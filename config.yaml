@@ -1,0 +1,65 @@
+project:
+  base_name: paw-mace-augmentation
+  split_name: 1k
+  run_name: auto
+
+  data_dir: /Users/jels/Desktop/mace_aug/data
+  out_dir: /Users/jels/Desktop/mace_aug/checkpoints
+
+  hpc_data_dir: /home/scratch12/jels/MP_FULL_2025
+  hpc_out_dir: /home/scratch12/jels/paw_mace_runs
+
+runtime:
+  use_hpc_paths: auto   # auto, true, false
+lightning:
+  enabled: true
+  accelerator: auto
+  devices: auto
+  precision: 32
+  log_every_n_steps: 1
+  model_summary_depth: 2
+  inference_speed_warmup_batches: 2
+  save_top_k: 1
+wandb:
+  enabled: true
+  project: auto
+  entity: null
+  name: auto
+  tags:
+    - direct-physical
+    - gated
+    - mace
+  mode: online
+
+data:
+  augmentation_channel: total   # total or mag
+  split_file: /home/scratch12/jels/MP_FULL_2025/datasplits_mpfull2025_1k.json
+  use_split_file_on_hpc: true
+  export_test_predictions: true
+  aug_pred_dir_test: auto
+
+seed: 5
+epochs: 5
+batch_size: 1
+val_fraction: 0.1
+
+optimizer:
+  lr: 0.01
+  backbone_lr_multiplier: 0.1
+  weight_decay: 0.000001
+  grad_clip: 0.0
+
+loss:
+  name: mse
+  delta: 1.0
+  gate_weight: 0.01
+  gate_threshold: 0.000001
+
+model:
+  hidden_width: 32
+  max_ell: 2
+  r_max: 12.0
+  num_interactions: 2
+  correlation: 2
+  avg_num_neighbors: 45.0
+  use_tensor_product_for_high_L: true
