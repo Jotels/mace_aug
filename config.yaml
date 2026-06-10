@@ -7,7 +7,7 @@ project:
   out_dir: /Users/jels/Desktop/mace_aug/checkpoints
 
   hpc_data_dir: /home/scratch12/jels/MP_FULL_2025
-  hpc_out_dir: /home/scratch12/jels/paw_mace_runs
+  hpc_out_dir: /home/scratch12/jels/paw_mace_runs/1k
 
 runtime:
   use_hpc_paths: auto   # auto, true, false
@@ -33,13 +33,14 @@ wandb:
 
 data:
   augmentation_channel: total   # total or mag
-  split_file: /home/scratch12/jels/MP_FULL_2025/datasplits_mpfull2025_1k.json
+  split_file: /home/energy/jels/mace_aug/data_splits/datasplits_mpfull2025_1k.json
   use_split_file_on_hpc: true
   export_test_predictions: true
   aug_pred_dir_test: auto
+  strict_split_ids: false
 
 seed: 5
-epochs: 5
+epochs: 20
 batch_size: 1
 val_fraction: 0.1
 

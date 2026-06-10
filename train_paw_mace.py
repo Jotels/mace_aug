@@ -221,9 +221,29 @@ def material_id_from_path(path: str | Path) -> str:
             return name[: -len(suffix)]
     return name
 
+def material_id_from_path(path: str | Path) -> str:
+    name = Path(path).name
+    for suffix in [
+        ".chgcar.lz4",
+        ".CHGCAR.lz4",
+        ".chgcar",
+        ".CHGCAR",
+        ".vasp",
+        ".lz4",
+    ]:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
 
 def find_chgcars(data_dir: str | Path) -> List[Path]:
+    """
+    Find CHGCAR-like files.
+
+    Uses recursive search because some HPC datasets are not always perfectly flat.
+    """
     data_dir = Path(data_dir)
+
     patterns = [
         "*.chgcar",
         "*.CHGCAR",
@@ -236,8 +256,10 @@ def find_chgcars(data_dir: str | Path) -> List[Path]:
     files = []
     for pat in patterns:
         files.extend(data_dir.glob(pat))
+        files.extend(data_dir.rglob(pat))
 
     files = sorted(set(p for p in files if p.is_file()))
+
     if not files:
         raise FileNotFoundError(f"No CHGCAR-like files found in {data_dir}")
 
@@ -255,54 +277,126 @@ def load_split_json(split_file: str | Path) -> Dict[str, List[str]]:
     return split
 
 
-def resolve_split_id_to_file(data_dir: str | Path, split_id: str) -> Path:
-    data_dir = Path(data_dir)
-    mid = material_id_from_path(split_id)
+def build_material_file_index(data_dir: str | Path) -> Dict[str, Path]:
+    files = find_chgcars(data_dir)
 
-    candidates = [
-        data_dir / f"{mid}.chgcar.lz4",
-        data_dir / f"{mid}.CHGCAR.lz4",
-        data_dir / f"{mid}.chgcar",
-        data_dir / f"{mid}.CHGCAR",
-        data_dir / f"{mid}.vasp",
-        data_dir / mid,
-    ]
+    file_index = {}
+    duplicates = {}
 
-    for p in candidates:
-        if p.exists():
-            return p
+    for p in files:
+        mid = material_id_from_path(p)
 
-    raise FileNotFoundError(
-        f"Could not resolve split ID '{split_id}' in {data_dir}. "
-        f"Tried examples: {candidates[:3]}"
-    )
+        if mid in file_index:
+            duplicates.setdefault(mid, []).append(p)
+            continue
+
+        file_index[mid] = p
+
+    if duplicates:
+        print(f"Warning: found {len(duplicates)} duplicate material IDs. Keeping first occurrence.")
+        for mid, paths in list(duplicates.items())[:10]:
+            print(f"  duplicate {mid}: kept {file_index[mid]}, ignored {paths[:3]}")
+
+    print(f"Indexed {len(file_index)} CHGCAR-like files in {data_dir}")
+
+    return file_index
 
 
-def files_from_split_ids(data_dir: str | Path, split_ids: List[str]) -> List[Path]:
-    return [resolve_split_id_to_file(data_dir, x) for x in split_ids]
+def files_from_split_ids(
+    file_index: Dict[str, Path],
+    split_ids: List[str],
+    split_name: str,
+    strict: bool = False,
+):
+    files = []
+    missing = []
+
+    for x in split_ids:
+        mid = material_id_from_path(x)
+
+        if mid in file_index:
+            files.append(file_index[mid])
+        else:
+            missing.append(mid)
+
+    if missing:
+        msg = (
+            f"{split_name}: skipping {len(missing)} missing IDs. "
+            f"First missing: {missing[:10]}"
+        )
+
+        if strict:
+            raise FileNotFoundError(msg)
+
+        print("Warning:", msg)
+
+    return files, missing
 
 
 def get_train_val_test_files(cfg: SimpleNamespace):
+    """
+    HPC/GPU:
+      use split JSON, but skip split IDs that cannot be resolved.
+
+    Local CPU:
+      ignore split JSON and use on-the-fly element-covered split.
+    """
     use_json_split = (
         bool(cfg.runtime.is_hpc)
         and bool(getattr(cfg.data, "use_split_file_on_hpc", True))
     )
 
     if use_json_split:
-        split = load_split_json(cfg.data.split_file)
+        split_file = Path(cfg.data.split_file)
+        split = load_split_json(split_file)
 
-        train_files = files_from_split_ids(cfg.project.effective_data_dir, split["train"])
-        val_files = files_from_split_ids(cfg.project.effective_data_dir, split["validation"])
-        test_files = files_from_split_ids(cfg.project.effective_data_dir, split["test"])
+        strict = bool(getattr(cfg.data, "strict_split_ids", False))
+        file_index = build_material_file_index(cfg.project.effective_data_dir)
 
-        print(f"Using split file: {cfg.data.split_file}")
-        print(f"  train={len(train_files)} validation={len(val_files)} test={len(test_files)}")
+        train_files, train_missing = files_from_split_ids(
+            file_index,
+            split["train"],
+            "train",
+            strict=strict,
+        )
+        val_files, val_missing = files_from_split_ids(
+            file_index,
+            split["validation"],
+            "validation",
+            strict=strict,
+        )
+        test_files, test_missing = files_from_split_ids(
+            file_index,
+            split["test"],
+            "test",
+            strict=strict,
+        )
 
-        return train_files, val_files, test_files, True
+        missing = {
+            "train": train_missing,
+            "validation": val_missing,
+            "test": test_missing,
+        }
+
+        print(f"Using split file: {split_file}")
+        print(
+            f"  train={len(train_files)} / {len(split['train'])} "
+            f"validation={len(val_files)} / {len(split['validation'])} "
+            f"test={len(test_files)} / {len(split['test'])}"
+        )
+
+        if len(train_files) == 0:
+            raise RuntimeError("No train files resolved from split.")
+        if len(val_files) == 0:
+            raise RuntimeError("No validation files resolved from split.")
+        if len(test_files) == 0:
+            print("Warning: no test files resolved from split; test/export will be skipped.")
+
+        return train_files, val_files, test_files, True, missing
 
     files = find_chgcars(cfg.project.effective_data_dir)
     print("Using local on-the-fly element-covered split.")
-    return files, None, None, False
+    return files, None, None, False, {"train": [], "validation": [], "test": []}
 
 
 def make_element_covered_split(dataset: Dataset, val_fraction: float, seed: int = 42):
@@ -1149,7 +1243,13 @@ def main():
     print(f"Data dir:       {cfg.project.effective_data_dir}")
     print(f"Out dir:        {out_dir}")
 
-    train_files, val_files, test_files, using_json_split = get_train_val_test_files(cfg)
+    train_files, val_files, test_files, using_json_split, split_missing = get_train_val_test_files(cfg)
+
+    if using_json_split and any(len(v) > 0 for v in split_missing.values()):
+        missing_path = out_dir / "missing_split_ids.json"
+        with open(missing_path, "w") as f:
+            json.dump(split_missing, f, indent=2)
+        print(f"Wrote missing split ID log to {missing_path}")
 
     if using_json_split:
         train_set = PAWCHGCARDataset(train_files, target_channel=target_channel)
