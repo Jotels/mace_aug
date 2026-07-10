@@ -1,18 +1,29 @@
-torch
-torchvision
-torchaudio
-e3nn
-mace-torch
-ase
-pymatgen
-h5py
+# Requires Python >=3.10 (cuequivariance-torch supports 3.10-3.14)
+# Install torch first, matched to your CUDA build:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+
+torch>=1.12
+e3nn==0.4.4              # pinned by MACE
 numpy
 scipy
-scikit-learn
+opt-einsum-fx           # import: opt_einsum_fx
+ase
+pymatgen                # CHGCAR parsing
+matscipy                # neighbour lists
+h5py
+lz4                     # import: lz4.frame
+PyYAML                  # import: yaml
+torch-ema               # import: torch_ema
+torchmetrics
+prettytable
 tqdm
-matplotlib
-ipython
-jupyter
-pytest
-black
-ruff
+lmdb                    # MACE data backend
+python-hostlist         # import: hostlist (MACE tools)
+configargparse          # MACE tools
+
+# Training / logging
+lightning               # import: lightning.pytorch (PyTorch Lightning 2.x)
+wandb                   # experiment tracking
+
+# CUDA-accelerated equivariance
+cuequivariance-torch>=0.2.0    # import: cuequivariance, cuequivariance_torch

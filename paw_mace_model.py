@@ -1,6 +1,12 @@
 # paw_mace_model.py
 from __future__ import annotations
 
+import os
+# e3nn (<=0.4.x) torch.load()s cached constants at import; torch>=2.6 defaults
+# weights_only=True and rejects them. Match the vendored mace convention so this
+# module imports standalone (e.g. `python paw_mace_model.py`). Set before e3nn.
+os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+
 from dataclasses import dataclass
 from typing import Dict, List, Tuple, Optional
 
@@ -232,15 +238,19 @@ class PAWTensorProductHead(nn.Module):
 
         self.to_seed = o3.Linear(self.hidden_irreps, self.seed_irreps)
 
-        # FullTensorProduct creates all allowed coupled irreps from seed x seed.
-        self.tp = o3.FullTensorProduct(self.seed_irreps, self.seed_irreps)
+        # TensorSquare = the symmetric square Sym^2(seed). This matches the
+        # physical target (D_ij = sum_n f_n c_n ⊗ c_n is a symmetric outer
+        # product) and drops the antisymmetric self-couplings that
+        # FullTensorProduct would compute as identically-zero columns
+        # (~2x smaller intermediate, same expressiveness — still reaches L=6).
+        self.tp = o3.TensorSquare(self.seed_irreps)
 
         # Keep only irreps needed by the final output, then mix to exact multiplicities.
         self.to_out = o3.Linear(self.tp.irreps_out, self.out_irreps)
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         s = self.to_seed(h)
-        z = self.tp(s, s)
+        z = self.tp(s)
         return self.to_out(z)
 
 
@@ -258,7 +268,11 @@ class MultiSchemaPAWHead(nn.Module):
         The same scalar gate multiplies all components in that irrep copy.
 
     Final e3nn-order output:
-        y = sigmoid(gate) * (value + element_bias)
+        y = sigmoid(gate) * value
+
+    The value head predicts a standardized residual (targets are standardized
+    per irrep copy in the data pipeline; see paw_stats.py). Predictions are
+    de-standardized before any conversion back to Sanvito/CHGCAR space.
 
     This is equivariance-safe because each gate is a scalar multiplying a whole irrep copy.
     """
@@ -273,11 +287,6 @@ class MultiSchemaPAWHead(nn.Module):
         self.hidden_irreps = o3.Irreps(hidden_irreps)
         self.max_dim = 390
         self.max_copies = MAX_SCHEMA_COPIES
-
-        # Physical coefficient intercept/baseline per element.
-        # This is in e3nn coefficient order.
-        self.element_bias = nn.Embedding(119, self.max_dim)
-        nn.init.zeros_(self.element_bias.weight)
 
         value_heads = {}
         gate_heads = {}
@@ -379,12 +388,8 @@ class MultiSchemaPAWHead(nn.Module):
             if idx.numel() == 0:
                 continue
 
-            # Value prediction in e3nn order.
+            # Value prediction in e3nn order (standardized residual).
             y_e3nn = self.heads[str(schema)](h[idx])
-
-            # Add element-specific physical baseline/intercept in e3nn order.
-            bias = self.element_bias(atomic_numbers[idx])[:, :schema]
-            y_e3nn = y_e3nn + bias
 
             # Gate logits: one scalar per irrep copy.
             gate_logits = self.gate_heads[str(schema)](h[idx])
@@ -427,9 +432,8 @@ class DualChannelPAWHead(nn.Module):
     Predicts both total and magnetization PAW augmentation coefficients.
 
     Each channel has:
-      - value prediction
+      - value prediction (standardized residual)
       - irrep-copy gates
-      - element bias
     """
 
     def __init__(
@@ -568,5 +572,4 @@ if __name__ == "__main__":
     out = head(h, atomic_numbers, output_order="sanvito")
     print(out["paw_total_padded"].shape, out["paw_total_schema_mask"].sum(dim=1).tolist())
     print(out["paw_mag_padded"].shape, out["paw_mag_schema_mask"].sum(dim=1).tolist())
-    print(y.shape, mask.sum(dim=1).tolist())
-    # Expected: [15, 33, 78, 138, 390]
+    # Expected valid lengths per atom: [15, 33, 78, 138, 390]

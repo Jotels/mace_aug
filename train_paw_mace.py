@@ -1,6 +1,21 @@
 # train_paw_mace.py
 from __future__ import annotations
 
+# --- vendored-mace bootstrap -------------------------------------------------
+# The vendored package (mace_aug/mace/mace) uses absolute imports internally
+# (`from mace.tools ...`), so it must be importable as top-level `mace`; but this
+# module uses `from mace.mace.X`. Reconcile both by putting the inner package on
+# the path as `mace` and aliasing `mace.mace` -> `mace`. Also sets the e3nn/torch
+# weights_only workaround (mace's __init__ does this on import). Idempotent.
+import os as _os, sys as _sys
+_os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+_MACE_PKG = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "mace")
+if _MACE_PKG not in _sys.path:
+    _sys.path.insert(0, _MACE_PKG)
+import mace as _mace  # noqa: E402  -> mace_aug/mace/mace
+_sys.modules.setdefault("mace.mace", _mace)
+# --- end bootstrap -----------------------------------------------------------
+
 import argparse
 import json
 import math
@@ -49,6 +64,7 @@ from paw_mace_model import (
     MAX_SCHEMA_COPIES,
     MultiSchemaPAWHead,
 )
+from paw_stats import PAWStats, compute_paw_stats, standardize, de_standardize
 
 
 # ----------------------------
@@ -465,10 +481,15 @@ class PAWCHGCARDataset(Dataset):
         files: List[Path],
         target_order: str = "e3nn",
         target_channel: str = "total",
+        stats: "PAWStats | None" = None,
     ):
         self.files = list(files)
         self.target_order = target_order
         self.target_channel = target_channel
+        # When set, targets are standardized per irrep copy (see paw_stats.py). The
+        # model then predicts a unit-scale residual; predictions are de-standardized
+        # at every writeback / Sanvito-conversion site.
+        self.stats = stats
 
         if target_channel not in {"total", "mag"}:
             raise ValueError(f"target_channel must be total or mag, got {target_channel}")
@@ -496,16 +517,26 @@ class PAWCHGCARDataset(Dataset):
             target = mag_target
             mask = mag_mask
 
+        atomic_numbers = batch_stub.atomic_numbers.long()
+
+        # Physical (pre-standardization) target: used for de-standardization checks
+        # and, crucially, for gate-activity targets (zero-ness is a physical
+        # property; standardizing 0e copies shifts their zeros).
+        target_phys = target
+        if self.stats is not None:
+            target = standardize(target, atomic_numbers, self.target_channel, self.stats)
+
         return {
             "path": path,
             "material_id": material_id_from_path(path),
 
-            "atomic_numbers": batch_stub.atomic_numbers.long(),
+            "atomic_numbers": atomic_numbers,
             "positions": batch_stub.positions.float(),
             "cell": batch_stub.cell.float(),
             "pbc": batch_stub.pbc.bool(),
 
             "target": target,
+            "target_phys": target_phys,
             "mask": mask,
             "has_mag": torch.tensor(bool(targets["has_mag"]), dtype=torch.bool),
         }
@@ -572,6 +603,7 @@ def collate_mace_graphs(items: List[Dict], z_table: AtomicNumberTable, r_max: fl
     batch["atomic_numbers"] = item["atomic_numbers"]
 
     batch["target"] = item["target"]
+    batch["target_phys"] = item["target_phys"]
     batch["mask"] = item["mask"]
     batch["has_mag"] = item["has_mag"].view(1)
 
@@ -798,12 +830,14 @@ def sanvito_component_error_stats_from_e3nn(pred, target, mask, atomic_numbers):
     return masked_error_stats(pred_sanvito, target_sanvito, mask)
 
 
-def single_channel_loss_and_metrics(model, batch, cfg):
+def single_channel_loss_and_metrics(model, batch, cfg, paw_stats=None, channel="total"):
     out = model(batch, output_order="e3nn")
 
     pred = out["paw_padded"]
     gate_logits = out["paw_gate_logits"]
-    target = batch["target"]
+    target = batch["target"]              # standardized (loss space) when paw_stats set
+    # batch is a mace AtomicData (dict-like, no .get); target_phys is set in collate.
+    target_phys = batch["target_phys"] if "target_phys" in batch else target
     mask = batch["mask"]
 
     if cfg.loss.name == "mse":
@@ -815,8 +849,10 @@ def single_channel_loss_and_metrics(model, batch, cfg):
     else:
         raise ValueError(f"Unknown loss name: {cfg.loss.name}")
 
+    # Gate-activity targets use the PHYSICAL target: zero-ness is a physical property,
+    # and standardizing 0e copies shifts their zeros (see paw_stats.py / plan §0.7).
     gate_target, gate_mask = make_irrep_copy_activity_targets(
-        target=target,
+        target=target_phys,
         mask=mask,
         atomic_numbers=batch["atomic_numbers"],
         threshold=cfg.loss.gate_threshold,
@@ -831,10 +867,18 @@ def single_channel_loss_and_metrics(model, batch, cfg):
 
     loss = value_loss + cfg.loss.gate_weight * gate_loss
 
-    stats = masked_error_stats(pred, target, mask)
+    # e3nn-space error is reported in the (standardized) loss space.
+    e3nn_stats = masked_error_stats(pred, target, mask)
+
+    # Sanvito-space error must be PHYSICAL: de-standardize the prediction, then
+    # compare against the physical target (avoids a double conversion of the target).
+    pred_phys = (
+        de_standardize(pred, batch["atomic_numbers"], channel, paw_stats)
+        if paw_stats is not None else pred
+    )
     sanvito_stats = sanvito_component_error_stats_from_e3nn(
-        pred,
-        target,
+        pred_phys,
+        target_phys,
         mask,
         batch["atomic_numbers"],
     )
@@ -843,9 +887,9 @@ def single_channel_loss_and_metrics(model, batch, cfg):
         "loss": loss,
         "loss_value": value_loss.detach(),
         "loss_gate": gate_loss.detach(),
-        "mae": stats["mae"],
-        "rmse": stats["rmse"],
-        "maxae": stats["maxae"],
+        "mae": e3nn_stats["mae"],
+        "rmse": e3nn_stats["rmse"],
+        "maxae": e3nn_stats["maxae"],
         "sanvito_mae": sanvito_stats["mae"],
         "sanvito_rmse": sanvito_stats["rmse"],
         "sanvito_maxae": sanvito_stats["maxae"],
@@ -866,6 +910,7 @@ class LightningPAWModule(pl.LightningModule):
         cfg: SimpleNamespace,
         target_channel: str,
         out_dir: str | Path,
+        paw_stats: "PAWStats | None" = None,
     ):
         super().__init__()
 
@@ -873,6 +918,7 @@ class LightningPAWModule(pl.LightningModule):
         self.cfg = cfg
         self.target_channel = target_channel
         self.out_dir = Path(out_dir)
+        self.paw_stats = paw_stats
 
         self.save_hyperparameters(
             {
@@ -919,6 +965,8 @@ class LightningPAWModule(pl.LightningModule):
             model=self.model,
             batch=batch,
             cfg=self.cfg,
+            paw_stats=self.paw_stats,
+            channel=self.target_channel,
         )
 
         log_data = {
@@ -998,18 +1046,28 @@ class LightningPAWModule(pl.LightningModule):
             model=self.model,
             batch=batch,
             cfg=self.cfg,
+            paw_stats=self.paw_stats,
+            channel=self.target_channel,
         )
 
+        # Report PHYSICAL test errors: de-standardize the prediction and compare
+        # against the physical target in both e3nn and Sanvito space.
+        if self.paw_stats is not None:
+            pred_phys = de_standardize(pred, batch["atomic_numbers"], self.target_channel, self.paw_stats)
+            target_phys = batch["target_phys"] if "target_phys" in batch else target
+        else:
+            pred_phys, target_phys = pred, target
+
         pred_sanvito = e3nn_to_sanvito_with_basis_padded(
-            pred,
+            pred_phys,
             batch["atomic_numbers"],
         )
         target_sanvito = e3nn_to_sanvito_with_basis_padded(
-            target,
+            target_phys,
             batch["atomic_numbers"],
         )
 
-        err = (pred - target)[mask]
+        err = (pred_phys - target_phys)[mask]
         sanvito_err = (pred_sanvito - target_sanvito)[mask]
 
         n_coeff = int(err.numel())
@@ -1114,6 +1172,7 @@ def export_test_augmentation_predictions(
     device: torch.device,
     out_dir: str | Path,
     target_channel: str,
+    paw_stats: "PAWStats | None" = None,
 ):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1125,8 +1184,12 @@ def export_test_augmentation_predictions(
         batch = batch.to(device) if hasattr(batch, "to") else batch
 
         out = model(batch, output_order="e3nn")
+        # De-standardize before writing physical coefficients to CHGCAR.
+        pred_e3nn = out["paw_padded"]
+        if paw_stats is not None:
+            pred_e3nn = de_standardize(pred_e3nn, batch["atomic_numbers"], target_channel, paw_stats)
         pred_sanvito = e3nn_to_sanvito_with_basis_padded(
-            out["paw_padded"],
+            pred_e3nn,
             batch["atomic_numbers"],
         )
 
@@ -1251,16 +1314,28 @@ def main():
             json.dump(split_missing, f, indent=2)
         print(f"Wrote missing split ID log to {missing_path}")
 
+    # Per-element target standardization stats, computed on the TRAIN split only,
+    # saved alongside the checkpoint so inference is reproducible (see paw_stats.py).
+    stats_min_atoms = int(getattr(cfg.data, "stats_min_atoms", 50))
+
     if using_json_split:
-        train_set = PAWCHGCARDataset(train_files, target_channel=target_channel)
-        val_set = PAWCHGCARDataset(val_files, target_channel=target_channel)
-        test_set = PAWCHGCARDataset(test_files, target_channel=target_channel)
+        paw_stats = compute_paw_stats([str(f) for f in train_files], min_atoms=stats_min_atoms)
+        train_set = PAWCHGCARDataset(train_files, target_channel=target_channel, stats=paw_stats)
+        val_set = PAWCHGCARDataset(val_files, target_channel=target_channel, stats=paw_stats)
+        test_set = PAWCHGCARDataset(test_files, target_channel=target_channel, stats=paw_stats)
     else:
         dataset = PAWCHGCARDataset(train_files, target_channel=target_channel)
         train_idx, val_idx = make_element_covered_split(dataset, cfg.val_fraction, cfg.seed)
+        # Train-only provenance: compute stats over the train subset's files, attach.
+        train_subset_files = [dataset.files[i] for i in train_idx]
+        paw_stats = compute_paw_stats([str(f) for f in train_subset_files], min_atoms=stats_min_atoms)
+        dataset.stats = paw_stats
         train_set = torch.utils.data.Subset(dataset, train_idx)
         val_set = torch.utils.data.Subset(dataset, val_idx)
         test_set = None
+
+    paw_stats.save(out_dir / "paw_stats.pt")
+    print(f"Saved PAW standardization stats to {out_dir / 'paw_stats.pt'}")
 
     # Use all known PAW elements to avoid expensive CHGCAR scanning for z_table.
     atomic_numbers = sorted(Z_TO_SCHEMA.keys())
@@ -1306,6 +1381,7 @@ def main():
         cfg=cfg,
         target_channel=target_channel,
         out_dir=out_dir,
+        paw_stats=paw_stats,
     )
 
     trainer = make_lightning_trainer(cfg, out_dir)
@@ -1342,6 +1418,7 @@ def main():
                 device=lit_model.device,
                 out_dir=aug_pred_dir_test,
                 target_channel=target_channel,
+                paw_stats=lit_model.paw_stats,
             )
 
     print("Done")

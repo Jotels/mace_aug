@@ -309,6 +309,7 @@ def run_prediction(
     chgcar_path: str,
     output_aug_txt: str | None = None,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    stats_path: str | None = None,
 ):
     # Load structure and CHGCAR.
     atoms, atomic_numbers_np, positions_np, cell_np, pbc_np = load_structure_from_chgcar(chgcar_path)
@@ -332,16 +333,28 @@ def run_prediction(
         pbc=pbc,
     )
 
-    # Model returns Sanvito-order padded prediction directly.
+    # Model returns standardized e3nn-order padded predictions.
     out = model(batch, output_order="e3nn")
 
+    # De-standardize BEFORE converting to Sanvito/CHGCAR space, so standardized
+    # coefficients never reach a CHGCAR (see paw_stats.py / plan §4). Local import
+    # avoids a circular dependency with paw_stats.
+    total_e3nn = out["paw_total_padded"]
+    mag_e3nn = out["paw_mag_padded"]
+    if stats_path is not None:
+        from paw_stats import PAWStats, de_standardize
+
+        paw_stats = PAWStats.load(stats_path)
+        total_e3nn = de_standardize(total_e3nn, atomic_numbers, "total", paw_stats)
+        mag_e3nn = de_standardize(mag_e3nn, atomic_numbers, "mag", paw_stats)
+
     y_total_sanvito = e3nn_to_sanvito_with_basis_padded(
-        out["paw_total_padded"],
+        total_e3nn,
         atomic_numbers,
     )
 
     y_mag_sanvito = e3nn_to_sanvito_with_basis_padded(
-        out["paw_mag_padded"],
+        mag_e3nn,
         atomic_numbers,
     )
 
