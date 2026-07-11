@@ -294,8 +294,12 @@ def _verify(stats: PAWStats, train_files: List[Path]):
         max_rms_dev = 0.0
         max_shift_L = 0.0
         min_scale = float("inf")
+        # Elements below min_atoms were standardized with schema-pooled stats, so
+        # their *per-Z* distribution isn't unit/zero. Only per-Z-standardized
+        # elements should be held to the mean~0 / RMS~1 checks below.
+        fb = set(stats.meta.get("used_fallback", {}).get(channel, []))
         for z, schema in Z_TO_SCHEMA.items():
-            if acc.n_atoms.get(z, 0) == 0:
+            if acc.n_atoms.get(z, 0) == 0 or z in fb:
                 continue
             for copy_idx, sl, ir in SCHEMA_COPY_SLICES[schema]:
                 res = _copy_mu_sig(acc.n_atoms[z], acc.sum_vec[z], acc.sumsq_vec[z], sl, 0, 0.0)
