@@ -193,6 +193,52 @@ def moments_from_coeffs(
     return moments, valid
 
 
+def moment_regularization_loss(
+    pred_coeff_padded: torch.Tensor,
+    target_coeff_padded: torch.Tensor,
+    atomic_numbers: torch.Tensor,
+    lambda_tr1: float = 0.05,
+    lambda_tr2: float = 0.02,
+    eps: float = 1e-6,
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """
+    Relative moment-MSE regularizer for physical e3nn-order PAW coefficients.
+
+    Uses Tr(D) and Tr(D^2), where D is the recoverable one-center matrix
+    reconstructed from the augmentation coefficients. This avoids eigenvalue
+    differentiation while still constraining the occupation spectrum.
+    """
+    zero = pred_coeff_padded.new_tensor(0.0)
+
+    if lambda_tr1 == 0.0 and lambda_tr2 == 0.0:
+        return zero, {
+            "moment_tr1_rel_mse": zero,
+            "moment_tr2_rel_mse": zero,
+        }
+
+    pred_m, pred_valid = moments_from_coeffs(pred_coeff_padded, atomic_numbers, [1, 2])
+    target_m, target_valid = moments_from_coeffs(target_coeff_padded, atomic_numbers, [1, 2])
+    valid = pred_valid & target_valid
+
+    if not bool(valid.any().detach().cpu()):
+        return zero, {
+            "moment_tr1_rel_mse": zero,
+            "moment_tr2_rel_mse": zero,
+        }
+
+    rel = (pred_m[valid] - target_m[valid]) / (target_m[valid].abs() + eps)
+    rel_sq = rel.pow(2)
+
+    tr1_rel_mse = rel_sq[:, 0].mean()
+    tr2_rel_mse = rel_sq[:, 1].mean()
+    loss = lambda_tr1 * tr1_rel_mse + lambda_tr2 * tr2_rel_mse
+
+    return loss, {
+        "moment_tr1_rel_mse": tr1_rel_mse,
+        "moment_tr2_rel_mse": tr2_rel_mse,
+    }
+
+
 def tr_d2_closed_form(
     coeff_padded: torch.Tensor,
     atomic_numbers: torch.Tensor,

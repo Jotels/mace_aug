@@ -7,31 +7,40 @@
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=30GB
 #SBATCH --time=50:00:00
-#SBATCH --output=check_data.out
-#SBATCH --error=check_data.err
+#SBATCH --output=get_stats.out
+#SBATCH --error=get_stats.err
 
-module load Python/3.11.3-GCCcore-12.3.0 CUDA/12.1.1 cuDNN/8.9.2.26-CUDA-12.1.1 cuTENSOR/1.7.0.1-CUDA-12.1.1
-
-# Fail fast during setup. `-u` is enabled only AFTER venv activation, because
-# activate scripts reference unbound vars and would trip `set -u`.
-set -eo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$REPO_ROOT"
-
+module load Python/3.11.3-GCCcore-12.3.0
 source .venv/bin/activate
 
 set -u   # safe now that activation is done
 
+REPO_ROOT="${REPO_ROOT:-$PWD}"
 PY="${PY:-$REPO_ROOT/.venv/bin/python}"
-DATA_DIR="${DATA_DIR:-$REPO_ROOT/data}"
+CONFIG="${CONFIG:-$REPO_ROOT/config.yaml}"
 SPLIT_DIR="${SPLIT_DIR:-$REPO_ROOT/data_splits}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/stats}"
-MIN_ATOMS="${MIN_ATOMS:-50}"
+MIN_ATOMS="${MIN_ATOMS:-0}"
 
 # e3nn (<=0.4.x) torch.load()s cached constants at import; torch>=2.6 needs this.
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
+
+# This is a SLURM job -- it always runs on the cluster, so ALWAYS use the HPC data
+# dir (project.hpc_data_dir), regardless of runtime.use_hpc_paths (which keys off
+# GPU availability and would mispick on this CPU partition). Override with DATA_DIR.
+# Plain YAML read only -- no torch/mace import needed just to resolve one path.
+if [ -z "${DATA_DIR:-}" ]; then
+  DATA_DIR="$("$PY" - "$CONFIG" <<'PY'
+import sys, yaml
+print(yaml.safe_load(open(sys.argv[1]))["project"]["hpc_data_dir"])
+PY
+)"
+fi
+
+if [ -z "$DATA_DIR" ]; then
+  echo "Could not resolve hpc_data_dir from $CONFIG" >&2
+  exit 1
+fi
 
 VERIFY_FLAG=""
 [ "${VERIFY:-0}" = "1" ] && VERIFY_FLAG="--verify"
@@ -39,6 +48,7 @@ VERIFY_FLAG=""
 mkdir -p "$OUT_DIR"
 
 echo "python:    $PY"
+echo "config:    $CONFIG"
 echo "data dir:  $DATA_DIR"
 echo "splits:    $SPLIT_DIR"
 echo "out dir:   $OUT_DIR"

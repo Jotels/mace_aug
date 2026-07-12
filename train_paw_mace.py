@@ -64,6 +64,7 @@ from paw_mace_model import (
     MAX_SCHEMA_COPIES,
     MultiSchemaPAWHead,
 )
+from paw_moments import moment_regularization_loss
 from paw_stats import PAWStats, compute_paw_stats, standardize, de_standardize
 
 
@@ -865,17 +866,39 @@ def single_channel_loss_and_metrics(model, batch, cfg, paw_stats=None, channel="
         gate_mask,
     )
 
-    loss = value_loss + cfg.loss.gate_weight * gate_loss
-
-    # e3nn-space error is reported in the (standardized) loss space.
-    e3nn_stats = masked_error_stats(pred, target, mask)
-
-    # Sanvito-space error must be PHYSICAL: de-standardize the prediction, then
-    # compare against the physical target (avoids a double conversion of the target).
+    # Moment regularization and Sanvito-space reporting both use PHYSICAL
+    # coefficients. De-standardize predictions before comparing to target_phys.
     pred_phys = (
         de_standardize(pred, batch["atomic_numbers"], channel, paw_stats)
         if paw_stats is not None else pred
     )
+
+    moment_enabled = (
+        channel == "total"
+        and bool(getattr(cfg.loss, "moment_reg_enabled", False))
+    )
+    if moment_enabled:
+        moment_loss, moment_stats = moment_regularization_loss(
+            pred_phys,
+            target_phys,
+            batch["atomic_numbers"],
+            lambda_tr1=float(getattr(cfg.loss, "moment_lambda_tr1", 0.05)),
+            lambda_tr2=float(getattr(cfg.loss, "moment_lambda_tr2", 0.02)),
+            eps=float(getattr(cfg.loss, "moment_eps", 1e-6)),
+        )
+    else:
+        moment_loss = pred.new_tensor(0.0)
+        moment_stats = {
+            "moment_tr1_rel_mse": pred.new_tensor(0.0),
+            "moment_tr2_rel_mse": pred.new_tensor(0.0),
+        }
+
+    loss = value_loss + cfg.loss.gate_weight * gate_loss + moment_loss
+
+    # e3nn-space error is reported in the (standardized) loss space.
+    e3nn_stats = masked_error_stats(pred, target, mask)
+
+    # Sanvito-space error must be PHYSICAL (avoids a double conversion of the target).
     sanvito_stats = sanvito_component_error_stats_from_e3nn(
         pred_phys,
         target_phys,
@@ -887,6 +910,9 @@ def single_channel_loss_and_metrics(model, batch, cfg, paw_stats=None, channel="
         "loss": loss,
         "loss_value": value_loss.detach(),
         "loss_gate": gate_loss.detach(),
+        "loss_moment": moment_loss.detach(),
+        "moment_tr1_rel_mse": moment_stats["moment_tr1_rel_mse"].detach(),
+        "moment_tr2_rel_mse": moment_stats["moment_tr2_rel_mse"].detach(),
         "mae": e3nn_stats["mae"],
         "rmse": e3nn_stats["rmse"],
         "maxae": e3nn_stats["maxae"],
@@ -973,6 +999,9 @@ class LightningPAWModule(pl.LightningModule):
             f"{stage}/loss": metrics["loss"],
             f"{stage}/loss_value": metrics["loss_value"],
             f"{stage}/loss_gate": metrics["loss_gate"],
+            f"{stage}/loss_moment": metrics["loss_moment"],
+            f"{stage}/moment_tr1_rel_mse": metrics["moment_tr1_rel_mse"],
+            f"{stage}/moment_tr2_rel_mse": metrics["moment_tr2_rel_mse"],
 
             f"{stage}/{self.target_channel}_mae": metrics["mae"],
             f"{stage}/{self.target_channel}_rmse": metrics["rmse"],
@@ -1012,6 +1041,7 @@ class LightningPAWModule(pl.LightningModule):
             "sum_loss": 0.0,
             "sum_value_loss": 0.0,
             "sum_gate_loss": 0.0,
+            "sum_moment_loss": 0.0,
 
             "sum_abs_err": 0.0,
             "sum_sq_err": 0.0,
@@ -1104,6 +1134,7 @@ class LightningPAWModule(pl.LightningModule):
         self.test_acc["sum_loss"] += float(metrics["loss"].detach().cpu())
         self.test_acc["sum_value_loss"] += float(metrics["loss_value"].detach().cpu())
         self.test_acc["sum_gate_loss"] += float(metrics["loss_gate"].detach().cpu())
+        self.test_acc["sum_moment_loss"] += float(metrics["loss_moment"].detach().cpu())
 
     def on_test_epoch_end(self):
         acc = self.test_acc
@@ -1124,6 +1155,7 @@ class LightningPAWModule(pl.LightningModule):
             "test_loss": acc["sum_loss"] / n_batches,
             "test_loss_value": acc["sum_value_loss"] / n_batches,
             "test_loss_gate": acc["sum_gate_loss"] / n_batches,
+            "test_loss_moment": acc["sum_moment_loss"] / n_batches,
 
             "test_component_mae": acc["sum_abs_err"] / n_coeff,
             "test_component_rmse": math.sqrt(acc["sum_sq_err"] / n_coeff),

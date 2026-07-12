@@ -55,6 +55,10 @@ loss:
   delta: 1.0
   gate_weight: 0.01
   gate_threshold: 0.000001
+  moment_reg_enabled: true
+  moment_lambda_tr1: 0.05
+  moment_lambda_tr2: 0.02
+  moment_eps: 0.000001
 
 model:
   hidden_width: 32

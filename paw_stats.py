@@ -189,7 +189,9 @@ def compute_paw_stats(train_files: List[str], min_atoms: int = 50, eps: float = 
     for c in CHANNELS:
         a = accum[c]
         for z, schema in Z_TO_SCHEMA.items():
-            per_z = a.n_atoms.get(z, 0) >= min_atoms
+            # `z in a.n_atoms` guards min_atoms=0: an absent element is 0 >= 0 but
+            # has no accumulated stats, so it must still take the fallback branch.
+            per_z = z in a.n_atoms and a.n_atoms[z] >= min_atoms
             if not per_z:
                 used_fallback[c].append(z)
             for copy_idx, sl, ir in SCHEMA_COPY_SLICES[schema]:

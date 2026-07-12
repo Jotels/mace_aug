@@ -3,14 +3,14 @@ project:
   split_name: 1k
   run_name: auto
 
-  data_dir: /Users/jels/Desktop/mace_aug/data
-  out_dir: /Users/jels/Desktop/mace_aug/checkpoints
+  data_dir: ./data
+  out_dir: ./checkpoints
 
   hpc_data_dir: /home/scratch12/jels/MP_FULL_2025
-  hpc_out_dir: /home/scratch12/jels/paw_mace_runs/1k
+  hpc_out_dir: ./paw_mace_runs/1k
 
 runtime:
-  use_hpc_paths: auto   # auto, true, false
+  use_hpc_paths: auto # auto, true, false
 lightning:
   enabled: true
   accelerator: auto
@@ -32,7 +32,7 @@ wandb:
   mode: online
 
 data:
-  augmentation_channel: total   # total or mag
+  augmentation_channel: total # total or mag
   split_file: /home/energy/jels/mace_aug/data_splits/datasplits_mpfull2025_1k.json
   use_split_file_on_hpc: true
   export_test_predictions: true
@@ -55,6 +55,10 @@ loss:
   delta: 1.0
   gate_weight: 0.01
   gate_threshold: 0.000001
+  moment_reg_enabled: true
+  moment_lambda_tr1: 0.05
+  moment_lambda_tr2: 0.02
+  moment_eps: 0.000001
 
 model:
   hidden_width: 32

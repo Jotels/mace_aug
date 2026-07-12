@@ -9,10 +9,13 @@ from __future__ import annotations
 import os
 os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 
+from pathlib import Path
+
 import numpy as np
 import torch
 from e3nn import o3
 
+from run_paw_chgcar import build_training_example_from_chgcar_dual
 from paw_mace_model import (
     SCHEMA_L_CHANNELS,
     build_sanvito_blocks,
@@ -23,6 +26,7 @@ from paw_moments import (
     reconstruct_D,
     spectral_moments,
     moments_from_coeffs,
+    moment_regularization_loss,
     tr_d2_closed_form,
 )
 from paw_basis_transform import e3nn_coeff_block_to_sanvito
@@ -184,10 +188,74 @@ def test_grad_flows_and_is_finite():
     print("[PASS] (grad) finite gradients through degenerate spectrum")
 
 
+def test_moment_regularization_loss():
+    """Moment regularizer is zero on exact matches, positive on perturbations, and differentiable."""
+    schema = 138
+    an = torch.tensor([Z_FOR_SCHEMA[schema]] * 2)
+    target = torch.zeros(2, 390, dtype=torch.float64)
+    target[:, :schema] = torch.randn(2, schema, dtype=torch.float64)
+
+    loss, stats = moment_regularization_loss(target, target, an)
+    assert abs(float(loss)) < 1e-14
+    assert abs(float(stats["moment_tr1_rel_mse"])) < 1e-14
+    assert abs(float(stats["moment_tr2_rel_mse"])) < 1e-14
+
+    pred = target.clone().detach()
+    pred[:, 0] = pred[:, 0] + 0.1
+    pred.requires_grad_(True)
+    loss, stats = moment_regularization_loss(pred, target, an)
+    assert float(loss.detach()) > 0.0
+    assert float(stats["moment_tr1_rel_mse"].detach()) > 0.0
+    loss.backward()
+    assert pred.grad is not None
+    assert torch.isfinite(pred.grad).all()
+    assert pred.grad.abs().sum() > 0.0
+
+    disabled, _ = moment_regularization_loss(
+        pred,
+        target,
+        an,
+        lambda_tr1=0.0,
+        lambda_tr2=0.0,
+    )
+    assert abs(float(disabled.detach())) < 1e-14
+    print("[PASS] (loss) moment regularization zero/positive/grad checks")
+
+
+def test_local_chgcar_moment_diagnostic():
+    """Smoke-test moment reconstruction on one local CHGCAR when ./data is available."""
+    files = sorted(Path("data").glob("*.chgcar.lz4"))
+    if not files:
+        print("[SKIP] (chgcar) no local data/*.chgcar.lz4 files")
+        return
+
+    batch, targets = build_training_example_from_chgcar_dual(
+        str(files[0]),
+        target_order="e3nn",
+    )
+    target = targets["total_target"].double()
+    atomic_numbers = batch.atomic_numbers.long()
+
+    moments, valid = moments_from_coeffs(target, atomic_numbers, [1, 2])
+    assert valid.all()
+    assert torch.isfinite(moments).all()
+
+    loss, _ = moment_regularization_loss(target, target, atomic_numbers)
+    assert abs(float(loss)) < 1e-14
+    print(
+        "[PASS] (chgcar) "
+        f"{files[0]} atoms={atomic_numbers.numel()} "
+        f"TrD_mean={moments[:, 0].mean().item():.6g} "
+        f"TrD2_mean={moments[:, 1].mean().item():.6g}"
+    )
+
+
 if __name__ == "__main__":
     test_a_alpha_roundtrip()
     test_b_moments_equal_eigh()
     test_c_convention_independence()
     test_e_tr_d2_closed_form()
     test_grad_flows_and_is_finite()
+    test_moment_regularization_loss()
+    test_local_chgcar_moment_diagnostic()
     print("\nAll paw_moments tests passed.")
