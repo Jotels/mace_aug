@@ -8,6 +8,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import torch
 from pymatgen.io.vasp.outputs import Chgcar
+from pymatgen.core.periodic_table import Element
 from paw_basis_transform import (
     sanvito_to_e3nn_with_basis_padded,
     e3nn_to_sanvito_with_basis_padded,
@@ -56,6 +57,7 @@ def materialized_chgcar_path(path: str):
 def parse_aug_channels_from_file(
     chgcar_path: str,
     atomic_numbers: np.ndarray,
+    lines: list[str] | None = None,
 ) -> Dict[str, List[np.ndarray] | None]:
     """
     Parse VASP CHGCAR augmentation occupancy blocks directly from raw text.
@@ -72,8 +74,12 @@ def parse_aug_channels_from_file(
 
     For nonmagnetic CHGCAR:
       only n_atoms augmentation blocks -> total
+
+    `lines` lets a caller that has already read the file text pass it in, to avoid
+    a second decompress/read (see build_stats_example_from_chgcar).
     """
-    lines = read_text_maybe_lz4(chgcar_path)
+    if lines is None:
+        lines = read_text_maybe_lz4(chgcar_path)
 
     aug_blocks = []
 
@@ -441,6 +447,98 @@ def build_training_example_from_chgcar(chgcar_path: str, target_order: str = "e3
         target_order=target_order,
     )
     return batch_stub, targets["total_target"], targets["total_mask"]
+
+
+def _atomic_numbers_from_chgcar_header(lines: list[str]) -> np.ndarray:
+    """
+    Atomic numbers in POSCAR/CHGCAR atom order, read straight from the header.
+
+    Reproduces pymatgen's `[site.specie.Z for site in Chgcar.structure]` exactly:
+    the structure is built from the POSCAR block as (element_0 x count_0,
+    element_1 x count_1, ...) in listed order, and Z comes from the same
+    pymatgen Element table. This avoids parsing the (huge) charge-density grid.
+
+    VASP5 CHGCAR header layout (fixed line offsets):
+      0 comment | 1 scale | 2-4 lattice | 5 element symbols | 6 counts
+    """
+    if len(lines) < 7:
+        raise ValueError("CHGCAR header too short to contain a POSCAR block")
+    symbols = lines[5].split()
+    counts_tok = lines[6].split()
+    # A VASP4 CHGCAR omits the symbols line, so line 5 is the integer counts and the
+    # elements are only in the POTCAR. pymatgen would need the POTCAR too; we can't
+    # map elements from the header alone, so refuse (caller skips / falls back).
+    if not symbols or all(t.lstrip("-").isdigit() for t in symbols):
+        raise ValueError("CHGCAR has no element-symbol line (VASP4 format); "
+                         "cannot resolve elements from header alone")
+    counts = [int(t) for t in counts_tok]
+    if len(counts) != len(symbols):
+        raise ValueError(f"CHGCAR header symbol/count mismatch: "
+                         f"{len(symbols)} symbols vs {len(counts)} counts")
+    z_by_symbol = {s: Element(s).Z for s in set(symbols)}
+    z_list: List[int] = []
+    for sym, n in zip(symbols, counts):
+        z_list.extend([z_by_symbol[sym]] * n)
+    return np.asarray(z_list, dtype=int)
+
+
+def build_stats_example_from_chgcar(chgcar_path: str, target_order: str = "e3nn"):
+    """
+    Lightweight loader for STATISTICS ONLY.
+
+    Produces byte-for-byte the same `atomic_numbers`, `total_target`, `mag_target`
+    and `has_mag` as build_training_example_from_chgcar_dual, but skips pymatgen's
+    full charge-density grid parse (and the .lz4 tempfile decompress + the second
+    file read): for stats we never use positions/cell/pbc or the density grid, only
+    atomic numbers and the augmentation-occupancy blocks. Reads the file text once.
+
+    Returns (atomic_numbers, targets) where targets has keys
+    total_target / mag_target / has_mag (no masks -- stats don't use them).
+    """
+    lines = read_text_maybe_lz4(chgcar_path)
+    atomic_numbers_np = _atomic_numbers_from_chgcar_header(lines)
+
+    aug = parse_aug_channels_from_file(chgcar_path, atomic_numbers_np, lines=lines)
+
+    total_sanvito, total_mask_sanvito = pack_aug_padded_sanvito(
+        aug["total"],
+        atomic_numbers_np,
+    )
+    mag_sanvito, mag_mask_sanvito, has_mag = pack_optional_aug_padded_sanvito(
+        aug["mag"],
+        atomic_numbers_np,
+    )
+
+    atomic_numbers = torch.tensor(atomic_numbers_np, dtype=torch.long)
+
+    if target_order == "sanvito":
+        total_target = total_sanvito
+        mag_target = mag_sanvito
+
+    elif target_order == "e3nn":
+        total_target, _ = sanvito_to_e3nn_with_basis_padded(
+            total_sanvito,
+            total_mask_sanvito,
+            atomic_numbers,
+        )
+        if has_mag:
+            mag_target, _ = sanvito_to_e3nn_with_basis_padded(
+                mag_sanvito,
+                mag_mask_sanvito,
+                atomic_numbers,
+            )
+        else:
+            mag_target = mag_sanvito
+
+    else:
+        raise ValueError(f"Unknown target_order={target_order}")
+
+    targets = {
+        "total_target": total_target,
+        "mag_target": mag_target,
+        "has_mag": has_mag,
+    }
+    return atomic_numbers, targets
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str, required=False, help="Path to torch-saved PAWMACEModel")

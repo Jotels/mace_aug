@@ -7,8 +7,11 @@
 #SBATCH --cpus-per-task=24
 #SBATCH --mem=60GB
 #SBATCH --time=50:00:00
-#SBATCH --output=get_stats.out
-#SBATCH --error=get_stats.err
+# Per-job log names (%j = job id). A fixed filename is reopened/truncated by every
+# submission, which yanks the inode out from under a still-running job and makes its
+# stdout fd go stale (OSError: [Errno 116] Stale file handle) mid-run.
+#SBATCH --output=get_stats_%j.out
+#SBATCH --error=get_stats_%j.err
 
 module load Python/3.11.3-GCCcore-12.3.0
 source .venv/bin/activate
@@ -91,20 +94,23 @@ for split in "${splits[@]}"; do
 
   out="$OUT_DIR/paw_stats_${name}.pt"
   echo "==== split: $name ===="
-  if "$PY" paw_stats.py \
+  "$PY" paw_stats.py \
         --data-dir "$DATA_DIR" \
         --split-file "$split" \
         --min-atoms "$MIN_ATOMS" \
         --num-workers "$NUM_WORKERS" \
         --out "$out" \
-        $VERIFY_FLAG; then
+        $VERIFY_FLAG
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
     echo "-> wrote $out"
     n_ok=$((n_ok + 1))
-  else
-    # No CHGCAR files for this split's train IDs are present locally. Fall back to
-    # ALL files in DATA_DIR (this mirrors local training, which ignores the JSON
-    # split and globs the data dir). On HPC every split has its own files, so this
-    # branch never triggers there.
+  elif [ "$rc" -eq 3 ]; then
+    # Exit 3 == this split matched no present train files. Fall back to ALL files in
+    # DATA_DIR (mirrors local training, which ignores the JSON split and globs the
+    # data dir). On HPC every split has its own files, so this never triggers there.
+    # Any OTHER non-zero exit is a real failure -- do NOT fall back (that would waste
+    # hours re-reading every file); report and move on.
     echo "!! no present train files for $name -> falling back to ALL files in $DATA_DIR"
     if "$PY" paw_stats.py \
           --data-dir "$DATA_DIR" \
@@ -117,6 +123,8 @@ for split in "${splits[@]}"; do
     else
       echo "-> skipped $name (no files available at all)"
     fi
+  else
+    echo "!! $name FAILED (exit $rc) -> not falling back; check the error log"
   fi
   echo
 done

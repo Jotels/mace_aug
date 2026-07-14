@@ -45,10 +45,23 @@ from paw_mace_model import (
     SCHEMA_COPY_SLICES,
     Z_TO_SCHEMA,
 )
-from run_paw_chgcar import build_training_example_from_chgcar_dual
+from run_paw_chgcar import (
+    build_training_example_from_chgcar_dual,
+    build_stats_example_from_chgcar,
+)
 
 MAX_DIM = 390
 CHANNELS = ("total", "mag")
+
+
+def _safe_print(*args, **kwargs):
+    """Best-effort logging. On a shared filesystem the SLURM .out handle can go
+    stale mid-job (OSError: [Errno 116] Stale file handle); a failed log write must
+    never abort a multi-hour computation, so swallow stdout/stderr I/O errors."""
+    try:
+        print(*args, **kwargs)
+    except OSError:
+        pass
 
 
 # ----------------------------
@@ -177,21 +190,36 @@ def _init_worker():
     torch.set_num_threads(1)
 
 
+def _accum_from(atomic_numbers, targets):
+    accum = {c: _ChannelAccum() for c in CHANNELS}
+    accum["total"].update(targets["total_target"], atomic_numbers)
+    if bool(targets["has_mag"]):
+        accum["mag"].update(targets["mag_target"], atomic_numbers)
+    return accum
+
+
 def _process_one(path: str):
     """Worker: read one file, return per-channel partial accumulators (or a skip).
 
-    Returns (ok: bool, skip_msg: Optional[str], accum: Optional[dict]).
+    Loader chain: the fast custom loader first (atomic numbers + augmentation blocks
+    only, no grid parse -- byte-identical targets to the default loader, verified in
+    test_stats_loader.py). If it fails (e.g. a header layout it can't parse), fall
+    back to the robust default pymatgen loader. Only if that also fails do we skip.
+
+    Returns (ok: bool, skip_msg: Optional[str], accum: Optional[dict], fell_back: bool).
     """
     try:
-        batch_stub, targets = build_training_example_from_chgcar_dual(str(path), target_order="e3nn")
-        atomic_numbers = batch_stub.atomic_numbers
-        accum = {c: _ChannelAccum() for c in CHANNELS}
-        accum["total"].update(targets["total_target"], atomic_numbers)
-        if bool(targets["has_mag"]):
-            accum["mag"].update(targets["mag_target"], atomic_numbers)
-        return True, None, accum
-    except Exception as e:
-        return False, f"{path}: {type(e).__name__}: {e}", None
+        atomic_numbers, targets = build_stats_example_from_chgcar(str(path), target_order="e3nn")
+        return True, None, _accum_from(atomic_numbers, targets), False
+    except Exception as e_fast:
+        try:
+            batch_stub, targets = build_training_example_from_chgcar_dual(str(path), target_order="e3nn")
+            return True, None, _accum_from(batch_stub.atomic_numbers, targets), True
+        except Exception as e_full:
+            return (False,
+                    f"{path}: custom loader {type(e_fast).__name__}: {e_fast}; "
+                    f"default loader {type(e_full).__name__}: {e_full}",
+                    None, False)
 
 
 def compute_paw_stats(train_files: List[str], min_atoms: int = 50, eps: float = 1e-6,
@@ -209,32 +237,38 @@ def compute_paw_stats(train_files: List[str], min_atoms: int = 50, eps: float = 
     workers = num_workers or os.cpu_count() or 1
     paths = [str(p) for p in train_files]
     total = len(paths)
-    print(f"  computing stats over {total} files with {workers} worker(s)", flush=True)
+    _safe_print(f"  computing stats over {total} files with {workers} worker(s)", flush=True)
 
     n_ok = 0
     n_skipped = 0
+    n_fallback = 0
     t0 = time.perf_counter()
     with Pool(processes=workers, initializer=_init_worker) as pool:
-        for i, (ok, skip_msg, part) in enumerate(
+        for i, (ok, skip_msg, part, fell_back) in enumerate(
             pool.imap_unordered(_process_one, paths, chunksize=8), start=1
         ):
             if ok:
                 # A missing / unreadable / malformed CHGCAR must not abort the whole
-                # pass — the worker returns ok=False and we skip it (there are usually
-                # a few in a large split).
+                # pass — the worker returns ok=False (after both loaders failed) and we
+                # skip it (there are usually a few in a large split).
                 for c in CHANNELS:
                     accum[c].merge_from(part[c])
                 n_ok += 1
+                if fell_back:
+                    n_fallback += 1
             else:
                 n_skipped += 1
-                print(f"  [skip] {skip_msg}", file=sys.stderr)
+                _safe_print(f"  [skip] {skip_msg}", file=sys.stderr)
             if i % 500 == 0 or i == total:
                 el = time.perf_counter() - t0
                 rate = i / el if el > 0 else 0.0
-                print(f"  {i}/{total} files ({el:.0f}s, {rate:.1f} files/s)", flush=True)
+                _safe_print(f"  {i}/{total} files ({el:.0f}s, {rate:.1f} files/s)", flush=True)
 
+    if n_fallback:
+        _safe_print(f"  {n_fallback} file(s) used the default pymatgen loader "
+                    f"(custom loader failed on them)", file=sys.stderr)
     if n_skipped:
-        print(f"  skipped {n_skipped} unreadable/invalid file(s); used {n_ok}", file=sys.stderr)
+        _safe_print(f"  skipped {n_skipped} unreadable/invalid file(s); used {n_ok}", file=sys.stderr)
 
     shift = {c: torch.zeros(119, MAX_DIM, dtype=torch.float64) for c in CHANNELS}
     scale = {c: torch.ones(119, MAX_DIM, dtype=torch.float64) for c in CHANNELS}
@@ -269,6 +303,7 @@ def compute_paw_stats(train_files: List[str], min_atoms: int = 50, eps: float = 
         "n_train_files": len(train_files),
         "n_files_used": n_ok,
         "n_files_skipped": n_skipped,
+        "n_files_loader_fallback": n_fallback,
         "n_atoms_total": {c: sum(accum[c].n_atoms.values()) for c in CHANNELS},
         "used_fallback": used_fallback,
     }
@@ -422,13 +457,17 @@ def main():
     if args.split_file:
         train_ids = train_ids_from_split(args.split_file)
         matched = [f for f in files if material_id_from_file(f) in train_ids]
-        print(f"Split '{Path(args.split_file).name}': {len(train_ids)} train IDs, "
-              f"{len(matched)}/{len(files)} present in {args.data_dir}")
+        _safe_print(f"Split '{Path(args.split_file).name}': {len(train_ids)} train IDs, "
+                    f"{len(matched)}/{len(files)} present in {args.data_dir}")
         files = matched
     if not files:
-        raise SystemExit(f"No CHGCAR train files found under {args.data_dir}"
-                         + (f" for split {args.split_file}" if args.split_file else ""))
-    print(f"Using {len(files)} train files")
+        # Distinct exit code (3) means "no files matched" specifically, so the shell
+        # wrapper can fall back to all-files only in that case -- and NOT on a crash.
+        _safe_print(f"No CHGCAR train files found under {args.data_dir}"
+                    + (f" for split {args.split_file}" if args.split_file else ""),
+                    file=sys.stderr)
+        sys.exit(3)
+    _safe_print(f"Using {len(files)} train files")
 
     split_label = Path(args.split_file).name if args.split_file else args.data_dir
     t_start = time.perf_counter()
@@ -436,11 +475,11 @@ def main():
                               num_workers=args.num_workers)
     elapsed = time.perf_counter() - t_start
     stats.save(args.out)
-    print(f"Saved stats to {args.out}")
     mm, ss = divmod(int(elapsed), 60)
-    print(f"Elapsed for {split_label}: {mm:d}m{ss:02d}s ({elapsed:.1f}s)")
-    print(f"  n_atoms_total: {stats.meta['n_atoms_total']}")
-    print(f"  fallback (total) elements: {len(stats.meta['used_fallback']['total'])}")
+    _safe_print(f"Saved stats to {args.out}")
+    _safe_print(f"Elapsed for {split_label}: {mm:d}m{ss:02d}s ({elapsed:.1f}s)")
+    _safe_print(f"  n_atoms_total: {stats.meta['n_atoms_total']}")
+    _safe_print(f"  fallback (total) elements: {len(stats.meta['used_fallback']['total'])}")
 
     if args.verify:
         _verify(stats, files)
