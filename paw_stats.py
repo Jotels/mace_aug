@@ -28,9 +28,14 @@ import os
 # weights_only=True and rejects them. Match the vendored mace convention so this
 # module is usable standalone (not only after `import mace`). Set before torch.
 os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+# One BLAS/OMP thread per process: workers are one-file-per-core, so per-process
+# threading would oversubscribe the node. Set before torch/numpy import.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import argparse
 import sys
+import time
+from multiprocessing import Pool
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -82,6 +87,17 @@ class _ChannelAccum:
             self.n_atoms_s[schema] = self.n_atoms_s.get(schema, 0) + n
             self.sum_vec_s[schema] = self.sum_vec_s.get(schema, torch.zeros(MAX_DIM, dtype=torch.double)) + s
             self.sumsq_vec_s[schema] = self.sumsq_vec_s.get(schema, torch.zeros(MAX_DIM, dtype=torch.double)) + ss
+
+    def merge_from(self, other: "_ChannelAccum"):
+        """Fold another accumulator's partial sums into self (exact addition)."""
+        for z, n in other.n_atoms.items():
+            self.n_atoms[z] = self.n_atoms.get(z, 0) + n
+            self.sum_vec[z] = self.sum_vec.get(z, torch.zeros(MAX_DIM, dtype=torch.double)) + other.sum_vec[z]
+            self.sumsq_vec[z] = self.sumsq_vec.get(z, torch.zeros(MAX_DIM, dtype=torch.double)) + other.sumsq_vec[z]
+        for schema, n in other.n_atoms_s.items():
+            self.n_atoms_s[schema] = self.n_atoms_s.get(schema, 0) + n
+            self.sum_vec_s[schema] = self.sum_vec_s.get(schema, torch.zeros(MAX_DIM, dtype=torch.double)) + other.sum_vec_s[schema]
+            self.sumsq_vec_s[schema] = self.sumsq_vec_s.get(schema, torch.zeros(MAX_DIM, dtype=torch.double)) + other.sumsq_vec_s[schema]
 
 
 def _copy_mu_sig(n_atoms: int, sum_vec: torch.Tensor, sumsq_vec: torch.Tensor,
@@ -155,29 +171,67 @@ class PAWStats:
 # Build from train files
 # ----------------------------
 
-def compute_paw_stats(train_files: List[str], min_atoms: int = 50, eps: float = 1e-6) -> PAWStats:
+def _init_worker():
+    # Pin torch to one thread so one file truly maps to one core (OMP is pinned via
+    # the module-level env var, inherited by fork / re-set by spawn on import).
+    torch.set_num_threads(1)
+
+
+def _process_one(path: str):
+    """Worker: read one file, return per-channel partial accumulators (or a skip).
+
+    Returns (ok: bool, skip_msg: Optional[str], accum: Optional[dict]).
+    """
+    try:
+        batch_stub, targets = build_training_example_from_chgcar_dual(str(path), target_order="e3nn")
+        atomic_numbers = batch_stub.atomic_numbers
+        accum = {c: _ChannelAccum() for c in CHANNELS}
+        accum["total"].update(targets["total_target"], atomic_numbers)
+        if bool(targets["has_mag"]):
+            accum["mag"].update(targets["mag_target"], atomic_numbers)
+        return True, None, accum
+    except Exception as e:
+        return False, f"{path}: {type(e).__name__}: {e}", None
+
+
+def compute_paw_stats(train_files: List[str], min_atoms: int = 50, eps: float = 1e-6,
+                      num_workers: Optional[int] = None) -> PAWStats:
     """
     One streaming pass over the TRAIN files. Reads both channels per file via
     build_training_example_from_chgcar_dual (target_order='e3nn'). For 'mag', only
     magnetic structures (has_mag) contribute.
+
+    Files are processed in parallel (one file per worker/core) and their additive
+    partial sums are merged in the parent. num_workers defaults to os.cpu_count().
     """
     accum = {c: _ChannelAccum() for c in CHANNELS}
 
+    workers = num_workers or os.cpu_count() or 1
+    paths = [str(p) for p in train_files]
+    total = len(paths)
+    print(f"  computing stats over {total} files with {workers} worker(s)", flush=True)
+
     n_ok = 0
     n_skipped = 0
-    for path in train_files:
-        # A missing / unreadable / malformed CHGCAR must not abort the whole pass —
-        # skip it and keep going (there are usually a few in a large split).
-        try:
-            batch_stub, targets = build_training_example_from_chgcar_dual(str(path), target_order="e3nn")
-            atomic_numbers = batch_stub.atomic_numbers
-            accum["total"].update(targets["total_target"], atomic_numbers)
-            if bool(targets["has_mag"]):
-                accum["mag"].update(targets["mag_target"], atomic_numbers)
-            n_ok += 1
-        except Exception as e:
-            n_skipped += 1
-            print(f"  [skip] {path}: {type(e).__name__}: {e}", file=sys.stderr)
+    t0 = time.perf_counter()
+    with Pool(processes=workers, initializer=_init_worker) as pool:
+        for i, (ok, skip_msg, part) in enumerate(
+            pool.imap_unordered(_process_one, paths, chunksize=8), start=1
+        ):
+            if ok:
+                # A missing / unreadable / malformed CHGCAR must not abort the whole
+                # pass — the worker returns ok=False and we skip it (there are usually
+                # a few in a large split).
+                for c in CHANNELS:
+                    accum[c].merge_from(part[c])
+                n_ok += 1
+            else:
+                n_skipped += 1
+                print(f"  [skip] {skip_msg}", file=sys.stderr)
+            if i % 500 == 0 or i == total:
+                el = time.perf_counter() - t0
+                rate = i / el if el > 0 else 0.0
+                print(f"  {i}/{total} files ({el:.0f}s, {rate:.1f} files/s)", flush=True)
 
     if n_skipped:
         print(f"  skipped {n_skipped} unreadable/invalid file(s); used {n_ok}", file=sys.stderr)
@@ -357,6 +411,8 @@ def main():
     ap.add_argument("--out", type=str, default="paw_stats.pt")
     ap.add_argument("--min-atoms", type=int, default=50)
     ap.add_argument("--eps", type=float, default=1e-6)
+    ap.add_argument("--num-workers", type=int, default=None,
+                    help="Parallel worker processes (default: os.cpu_count()).")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--split-file", type=str, default=None,
                     help="datasplits_*.json; restrict to its 'train' IDs present in --data-dir.")
@@ -374,9 +430,15 @@ def main():
                          + (f" for split {args.split_file}" if args.split_file else ""))
     print(f"Using {len(files)} train files")
 
-    stats = compute_paw_stats(files, min_atoms=args.min_atoms, eps=args.eps)
+    split_label = Path(args.split_file).name if args.split_file else args.data_dir
+    t_start = time.perf_counter()
+    stats = compute_paw_stats(files, min_atoms=args.min_atoms, eps=args.eps,
+                              num_workers=args.num_workers)
+    elapsed = time.perf_counter() - t_start
     stats.save(args.out)
     print(f"Saved stats to {args.out}")
+    mm, ss = divmod(int(elapsed), 60)
+    print(f"Elapsed for {split_label}: {mm:d}m{ss:02d}s ({elapsed:.1f}s)")
     print(f"  n_atoms_total: {stats.meta['n_atoms_total']}")
     print(f"  fallback (total) elements: {len(stats.meta['used_fallback']['total'])}")
 

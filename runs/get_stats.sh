@@ -4,8 +4,8 @@
 #SBATCH --partition=xeon24el8
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=30GB
+#SBATCH --cpus-per-task=24
+#SBATCH --mem=60GB
 #SBATCH --time=50:00:00
 #SBATCH --output=get_stats.out
 #SBATCH --error=get_stats.err
@@ -21,6 +21,9 @@ CONFIG="${CONFIG:-$REPO_ROOT/config.yaml}"
 SPLIT_DIR="${SPLIT_DIR:-$REPO_ROOT/data_splits}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/stats}"
 MIN_ATOMS="${MIN_ATOMS:-0}"
+# Parallel workers per split. Defaults to the SLURM allocation (cpus-per-task), or
+# nproc when run outside SLURM. One file is processed per worker/core.
+NUM_WORKERS="${NUM_WORKERS:-${SLURM_CPUS_PER_TASK:-$(nproc)}}"
 
 # e3nn (<=0.4.x) torch.load()s cached constants at import; torch>=2.6 needs this.
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
@@ -47,12 +50,21 @@ VERIFY_FLAG=""
 
 mkdir -p "$OUT_DIR"
 
+# Optional positional args pick which split(s) to run (e.g. `get_stats.sh full` or
+# `get_stats.sh full 50k`). Matches either the short name (full) or the full split
+# name (mpfull2025_full). No args -> run all splits.
+WANT_SPLITS=("$@")
+
 echo "python:    $PY"
 echo "config:    $CONFIG"
 echo "data dir:  $DATA_DIR"
 echo "splits:    $SPLIT_DIR"
 echo "out dir:   $OUT_DIR"
 echo "min atoms: $MIN_ATOMS"
+echo "workers:   $NUM_WORKERS"
+if [ ${#WANT_SPLITS[@]} -gt 0 ]; then
+  echo "selected:  ${WANT_SPLITS[*]}"
+fi
 echo
 
 shopt -s nullglob
@@ -66,12 +78,24 @@ n_ok=0
 for split in "${splits[@]}"; do
   name="$(basename "$split" .json)"
   name="${name#datasplits_}"          # e.g. mpfull2025_1k
+  short="${name#mpfull2025_}"         # e.g. 1k / full
+
+  # If specific split(s) were requested, skip everything that doesn't match.
+  if [ ${#WANT_SPLITS[@]} -gt 0 ]; then
+    match=0
+    for want in "${WANT_SPLITS[@]}"; do
+      if [ "$want" = "$short" ] || [ "$want" = "$name" ]; then match=1; break; fi
+    done
+    [ "$match" = 1 ] || continue
+  fi
+
   out="$OUT_DIR/paw_stats_${name}.pt"
   echo "==== split: $name ===="
   if "$PY" paw_stats.py \
         --data-dir "$DATA_DIR" \
         --split-file "$split" \
         --min-atoms "$MIN_ATOMS" \
+        --num-workers "$NUM_WORKERS" \
         --out "$out" \
         $VERIFY_FLAG; then
     echo "-> wrote $out"
@@ -85,6 +109,7 @@ for split in "${splits[@]}"; do
     if "$PY" paw_stats.py \
           --data-dir "$DATA_DIR" \
           --min-atoms "$MIN_ATOMS" \
+          --num-workers "$NUM_WORKERS" \
           --out "$out" \
           $VERIFY_FLAG; then
       echo "-> wrote $out (fallback: all available files)"

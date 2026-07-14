@@ -27,3 +27,6 @@ wandb                   # experiment tracking
 
 # CUDA-accelerated equivariance
 cuequivariance-torch>=0.2.0    # import: cuequivariance, cuequivariance_torch
+
+# GPAW pipeline
+gpaw=25.7.0
