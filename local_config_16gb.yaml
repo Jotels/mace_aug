@@ -1,0 +1,201 @@
+# local_config_16gb.yaml
+# ---------------------------------------------------------------------------
+# A copy of local_config.yaml tuned for a single local machine with ONE GPU of
+# ~16 GB (e.g. RTX 4060 Ti 16GB / 4070 Ti / V100-16GB). Only the values that
+# actually matter for a local single-GPU run were changed; everything else
+# mirrors local_config.yaml so results stay comparable.
+#
+# The memory levers, in rough order of impact, are documented in the `model`
+# section at the bottom. If you hit CUDA OOM, work down that list.
+# ---------------------------------------------------------------------------
+
+project:
+  base_name: paw-mace-augmentation
+  split_name: 1k
+  run_name: auto
+
+  data_dir: ./data
+  out_dir: ./checkpoints
+
+  # Kept for reference only; ignored when use_hpc_paths is false (below).
+  hpc_data_dir: /home/scratch12/jels/MP_FULL_2025
+  hpc_out_dir: /home/scratch12/jels/paw_mace_runs/1k
+
+runtime:
+  # Local machine => force the local data_dir/out_dir instead of HPC scratch.
+  use_hpc_paths: false # auto, true, false
+
+lightning:
+  enabled: true
+  accelerator: gpu # was "auto"; pin to the local GPU
+  devices: 1       # single GPU
+  # precision 32 is the safe default. Equivariant (e3nn) tensor products are
+  # sensitive to low precision, so keep 32 unless you actually OOM. If you do,
+  # "bf16-mixed" (Ampere+) is the better fallback than "16-mixed" for numerical
+  # stability, and roughly halves activation memory.
+  precision: 32
+  log_every_n_steps: 1
+  model_summary_depth: 2
+  inference_speed_warmup_batches: 2
+  save_top_k: 1
+
+wandb:
+  enabled: true
+  project: auto
+  entity: null
+  name: auto
+  tags:
+    - direct-physical
+    - gated
+    - mace
+    - local-16gb
+  # Use "offline" if this machine has no/limited internet; sync later with
+  # `wandb sync`. "online" streams live.
+  mode: online
+
+data:
+  augmentation_channel: total # total or mag
+  # Precomputed per-element standardization stats (paw_stats.py). null/auto =>
+  # recompute from this run's train split. Point at a stats/*.pt to skip the
+  # (slow) recompute — a real time-saver for repeated local runs.
+  stats_file: null
+  # Local path to the split file. The default below is an HPC path; change it to
+  # wherever your split JSON lives locally (e.g. ./data_splits/...json).
+  split_file: /home/energy/jels/mace_aug/data_splits/datasplits_mpfull2025_1k.json
+  use_split_file_on_hpc: true
+  export_test_predictions: true
+  aug_pred_dir_test: auto
+  strict_split_ids: false
+
+seed: 5
+epochs: 20
+
+# IMPORTANT: batch_size MUST be 1 — collate_mace_graphs only supports
+# batch_size=1 (train_paw_mace.py raises otherwise), and the current Trainer
+# does NOT wire up accumulate_grad_batches, so there is no gradient-accumulation
+# knob to compensate. Effective batch size is fixed at 1 graph per step.
+batch_size: 1
+
+# DataLoader workers. 0 = load in the main process (default). On a local box a
+# few workers overlap CHGCAR I/O with GPU compute; 4 is a reasonable start.
+# This is CPU/RAM only — it does not affect GPU memory.
+num_workers: 4
+
+val_fraction: 0.1
+
+optimizer:
+  lr: 0.01
+  backbone_lr_multiplier: 0.1 # backbone LR = lr * this; head trains faster
+  weight_decay: 0.000001
+  # NOTE: grad_clip is currently a DEAD knob — the Trainer never reads it and
+  # does not set gradient_clip_val, so changing this has no effect today.
+  grad_clip: 0.0
+
+# ===========================================================================
+# LOSS — the "eigenvalue loss" hyperparameters
+# ===========================================================================
+# NOTE: there is deliberately NO eigenvalue loss. The eigenvalues of the on-site
+# PAW density matrix D are maximally degenerate by symmetry, so backprop through
+# eigh (gradient ~ 1/(lambda_i - lambda_j)) is a NaN factory (see paw_moments.py).
+# Instead we regularize the power-sum spectral MOMENTS Tr(D^k), which are smooth
+# polynomial invariants that carry the same spectral information (Newton's
+# identities). So "eigenvalue loss" == moment regularization below.
+#
+# Total loss = value_loss + gate_weight * gate_loss + moment_loss
+#   moment_loss = lambda_tr1 * relMSE(Tr(D))  +  lambda_tr2 * relMSE(Tr(D^2))
+# and the moment terms are computed on PHYSICAL (de-standardized) coefficients.
+loss:
+  # Primary reconstruction loss on the coefficients: mse | mae | huber.
+  name: mse
+  delta: 1.0 # Huber transition point; only used when name == huber.
+
+  # --- Gate (activity) loss: BCE on which irrep copies are on/off ---
+  # gate_weight scales a BCE loss that predicts which irrep copies are nonzero.
+  # gate_threshold is the PHYSICAL magnitude below which a copy counts as "off"
+  # (zero-ness is judged on the physical target, not the standardized one).
+  gate_weight: 0.01
+  gate_threshold: 0.000001
+
+  # --- Moment regularization (the "eigenvalue"/occupation-spectrum constraint) ---
+  # Only active when augmentation_channel == "total" (skipped for the mag
+  # channel). It softly ties the predicted occupation spectrum to the target.
+  moment_reg_enabled: true
+
+  # Weight on relative-MSE of Tr(D) (k=1). Tr(D) is EXACT (the total on-site
+  # occupation / charge on the atom), so this is the trustworthy, physically
+  # meaningful term — keep it the larger of the two.
+  moment_lambda_tr1: 0.05
+
+  # Weight on relative-MSE of Tr(D^2) (k=2 = ||D-hat||_F^2, the spread/second
+  # moment of the spectrum). For off-diagonal opposite-parity blocks D^2 is only
+  # a lower-bound reconstruction (except schema 15), so trust it less — keep it
+  # smaller than lambda_tr1.
+  moment_lambda_tr2: 0.02
+
+  # Floor in the relative denominator (|target| + eps) so atoms whose target
+  # moment is ~0 don't blow up the relative error. Leave tiny.
+  moment_eps: 0.000001
+  # Tuning: value_loss is O(1) standardized MSE. Keep the lambdas small so the
+  # moments act as a gentle physical prior, not the main objective. If training
+  # destabilizes or the fit is dragged off the raw coefficients, lower both
+  # lambdas (or set moment_reg_enabled: false to isolate the effect). Setting
+  # both lambdas to 0 short-circuits the moment computation entirely.
+
+# ===========================================================================
+# MODEL — architectural parameters (these set BOTH accuracy and GPU memory)
+# ===========================================================================
+# hidden_irreps are built as: for each L in 0..max_ell, `hidden_width` copies.
+# So hidden_width=32, max_ell=3  =>  "32x0e + 32x1o + 32x2e + 32x3o".
+# The two knobs that dominate memory/compute are hidden_width and max_ell,
+# because they multiply through every tensor product in every interaction layer.
+#
+# Memory levers, biggest first — turn these down if you OOM on 16 GB:
+#   1. r_max            — the #1 lever for dense/large cells (see below).
+#   2. hidden_width     — near-linear in memory & compute; the main capacity dial.
+#   3. max_ell          — superlinear: adds angular channels AND TP paths.
+#   4. correlation      — superlinear body-order expansion.
+#   5. num_interactions — ~linear per message-passing layer.
+#   6. use_tensor_product_for_high_L — NOT a free memory knob; see its note.
+model:
+  # Feature multiplicity per L channel. Main capacity/memory dial. 32 is
+  # typically fine on 16 GB at batch_size=1; drop to 24/16 for headroom, or push
+  # to 48/64 only if memory allows (watch the largest structures in the split).
+  hidden_width: 32
+
+  # Max spherical-harmonic degree L. Sets the highest angular channel in the
+  # hidden irreps AND the order of the edge tensor products => cost grows
+  # superlinearly with max_ell. 3 is expressive; dropping to 2 is a large memory
+  # saving. Must be >= the highest L your PAW target schema needs.
+  max_ell: 3
+
+  # Radial cutoff in Angstrom. Controls the neighbor count => number of graph
+  # EDGES, which dominates message-passing memory. 12.0 A is very large (typical
+  # MACE uses 4-6 A) and is the single biggest OOM risk on dense cells. If you
+  # reduce it, also revisit avg_num_neighbors and be aware you are shrinking the
+  # receptive field (a physics change, not just a perf knob) — don't tweak it
+  # casually if you need to match HPC results.
+  r_max: 12.0
+
+  # Number of message-passing / interaction layers. Memory ~linear per layer.
+  # 2 is already minimal for MACE; going to 1 loses a lot of expressivity.
+  num_interactions: 2
+
+  # ACE body-order correlation nu (product order of the symmetric contraction).
+  # 2 => up to 3-body terms. Higher correlation blows up the symmetric tensor
+  # product superlinearly (memory + compile time); keep at 2 on 16 GB.
+  correlation: 2
+
+  # Normalization constant for message aggregation (divides the neighbor sum).
+  # Not a memory knob, but it should roughly match the actual mean neighbor count
+  # implied by r_max on this dataset — keep consistent if you change r_max.
+  avg_num_neighbors: 45.0
+
+  # PAW head selector. NOT a safe memory knob — leave it true here.
+  #   true  => PAWTensorProductHead: symmetric TensorSquare of the ell<=3
+  #            features, which is what lets max_ell=3 hidden features produce the
+  #            PAW outputs up to L=6 (3 (x) 3 contains L=0..6).
+  #   false => PAWIrrepHead: a single o3.Linear that can only emit output orders
+  #            already present in the hidden irreps. With max_ell=3 it CANNOT
+  #            produce L=6 and the model is broken. Only set false if you raise
+  #            max_ell to cover every PAW output order (much more expensive).
+  use_tensor_product_for_high_L: true

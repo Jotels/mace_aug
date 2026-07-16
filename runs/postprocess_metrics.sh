@@ -7,9 +7,6 @@
 #SBATCH --cpus-per-task=24
 #SBATCH --mem=60GB
 #SBATCH --time=50:00:00
-# Per-job log names (%j = job id). A fixed filename is reopened/truncated by every
-# submission, which yanks the inode out from under a still-running job and makes its
-# stdout fd go stale (OSError: [Errno 116] Stale file handle) mid-run.
 #SBATCH --output=postprocess_metrics_%j.out
 #SBATCH --error=postprocess_metrics_%j.err
 
