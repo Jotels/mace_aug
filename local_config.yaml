@@ -33,6 +33,9 @@ wandb:
 
 data:
   augmentation_channel: total # total or mag
+  # Precomputed per-element standardization stats (paw_stats.py). null/auto => recompute
+  # from this run's train split. Set to a stats/*.pt to skip the recompute.
+  stats_file: null
   split_file: /home/energy/jels/mace_aug/data_splits/datasplits_mpfull2025_1k.json
   use_split_file_on_hpc: true
   export_test_predictions: true

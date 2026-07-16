@@ -17,6 +17,7 @@ _sys.modules.setdefault("mace.mace", _mace)
 # --- end bootstrap -----------------------------------------------------------
 
 import argparse
+import csv
 import json
 import math
 import random
@@ -64,7 +65,7 @@ from paw_mace_model import (
     MAX_SCHEMA_COPIES,
     MultiSchemaPAWHead,
 )
-from paw_moments import moment_regularization_loss
+from paw_moments import moment_regularization_loss, moments_from_coeffs
 from paw_stats import PAWStats, compute_paw_stats, standardize, de_standardize
 
 
@@ -955,6 +956,8 @@ class LightningPAWModule(pl.LightningModule):
         )
 
         self.test_acc = None
+        self.test_per_structure = []
+        self.test_csv_path = None
         self.test_speed_warmup_batches = int(
             getattr(cfg.lightning, "inference_speed_warmup_batches", 2)
         )
@@ -1032,6 +1035,7 @@ class LightningPAWModule(pl.LightningModule):
         return self._shared_step(batch, "val")
 
     def on_test_epoch_start(self):
+        self.test_per_structure = []
         self.test_acc = {
             "n_batches": 0,
             "n_structures": 0,
@@ -1124,6 +1128,51 @@ class LightningPAWModule(pl.LightningModule):
 
             self.test_acc["n_coeff"] += n_coeff
 
+        # ---- per-structure / per-atom error row (physical e3nn space) ----
+        # MAE/MSE per atom = mean over that atom's valid (masked) coefficients.
+        maskf = mask.float()
+        diff = pred_phys - target_phys
+        per_atom_count = maskf.sum(dim=1).clamp_min(1.0)
+        atomic_mae = (diff.abs() * maskf).sum(dim=1) / per_atom_count
+        atomic_mse = (diff ** 2 * maskf).sum(dim=1) / per_atom_count
+
+        total_count = maskf.sum().clamp_min(1.0)
+        total_mae = (diff.abs() * maskf).sum() / total_count
+        total_mse = (diff ** 2 * maskf).sum() / total_count
+
+        # Tr(D) and Tr(D^2) per-atom relative squared error, same definition as
+        # the moment regularizer (rel = (pred - target) / (|target| + eps)).
+        pred_m, pred_valid = moments_from_coeffs(pred_phys, batch["atomic_numbers"], [1, 2])
+        target_m, target_valid = moments_from_coeffs(target_phys, batch["atomic_numbers"], [1, 2])
+        m_valid = pred_valid & target_valid
+        rel_sq = ((pred_m - target_m) / (target_m.abs() + 1e-6)) ** 2  # [n_atoms, 2]
+
+        def _round_list(t, valid=None):
+            vals = t.detach().cpu().tolist()
+            if valid is None:
+                return [round(float(v), 8) for v in vals]
+            keep = valid.detach().cpu().tolist()
+            return [round(float(v), 8) if ok else None for v, ok in zip(vals, keep)]
+
+        def _round_or_none(t, valid):
+            v = t[valid]
+            return round(float(v.mean()), 8) if v.numel() > 0 else None
+
+        self.test_per_structure.append({
+            "material_id": batch["material_ids"][0],
+            "n_atoms": n_atoms,
+            "n_coeff": n_coeff,
+            "atomic_numbers": batch["atomic_numbers"].detach().cpu().tolist(),
+            "total_mae": round(float(total_mae), 8),
+            "atomic_mae": _round_list(atomic_mae),
+            "total_mse": round(float(total_mse), 8),
+            "atomic_mse": _round_list(atomic_mse),
+            "total_tr1_rel_mse": _round_or_none(rel_sq[:, 0], m_valid),
+            "atomic_tr1_rel_mse": _round_list(rel_sq[:, 0], m_valid),
+            "total_tr2_rel_mse": _round_or_none(rel_sq[:, 1], m_valid),
+            "atomic_tr2_rel_mse": _round_list(rel_sq[:, 1], m_valid),
+        })
+
         if batch_idx >= self.test_speed_warmup_batches:
             self.test_acc["inference_time_s"] += float(t1 - t0)
             self.test_acc["timed_batches"] += 1
@@ -1191,6 +1240,27 @@ class LightningPAWModule(pl.LightningModule):
                     f.write(f"{k}: {v}\n")
 
             print(f"Wrote test summary to {self.out_dir}")
+
+            csv_path = self.out_dir / "test_per_structure_errors.csv"
+            fieldnames = [
+                "material_id", "n_atoms", "n_coeff", "atomic_numbers",
+                "total_mae", "atomic_mae",
+                "total_mse", "atomic_mse",
+                "total_tr1_rel_mse", "atomic_tr1_rel_mse",
+                "total_tr2_rel_mse", "atomic_tr2_rel_mse",
+            ]
+            with open(csv_path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                for row in self.test_per_structure:
+                    # List-valued columns are serialized as JSON so they round-trip.
+                    writer.writerow({
+                        k: json.dumps(v) if isinstance(v, list) else v
+                        for k, v in row.items()
+                    })
+
+            self.test_csv_path = str(csv_path)
+            print(f"Wrote per-structure error CSV to {csv_path}")
 
 
 # ----------------------------
@@ -1309,13 +1379,33 @@ def make_lightning_trainer(cfg: SimpleNamespace, out_dir: Path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, default="config.yaml")
+    # Per-split overrides: one shared config, one submit script per split (see runs/).
+    parser.add_argument("--split-name", type=str, default=None,
+                        help="Override project.split_name (wandb/project naming).")
+    parser.add_argument("--split-file", type=str, default=None,
+                        help="Override data.split_file (datasplits_*.json).")
+    parser.add_argument("--stats-file", type=str, default=None,
+                        help="Override data.stats_file: load precomputed PAW stats "
+                             "instead of recomputing from the train split.")
+    parser.add_argument("--out-dir", type=str, default=None,
+                        help="Override the effective output dir (keeps per-split runs "
+                             "from colliding, since run_name does not encode the split).")
     args = parser.parse_args()
 
     if pl is None:
         raise ImportError("Install Lightning with: pip install lightning")
 
     cfg = load_config(args.config)
+    # Apply split_name before apply_auto_names (it feeds the project/wandb names).
+    if args.split_name is not None:
+        cfg.project.split_name = args.split_name
+    if args.split_file is not None:
+        cfg.data.split_file = args.split_file
+    if args.stats_file is not None:
+        cfg.data.stats_file = args.stats_file
     cfg = apply_runtime_paths(cfg)
+    if args.out_dir is not None:
+        cfg.project.effective_out_dir = args.out_dir
     cfg = apply_auto_names(cfg)
 
     seed_everything(cfg.seed)
@@ -1350,17 +1440,32 @@ def main():
     # saved alongside the checkpoint so inference is reproducible (see paw_stats.py).
     stats_min_atoms = int(getattr(cfg.data, "stats_min_atoms", 50))
 
+    # A precomputed stats file (config data.stats_file or --stats-file) skips the
+    # per-run recompute. "auto"/empty means "recompute from this run's train split".
+    stats_file = getattr(cfg.data, "stats_file", None)
+    use_stats_file = (
+        stats_file is not None
+        and str(stats_file).strip().lower() not in {"", "none", "null", "auto"}
+    )
+    if use_stats_file:
+        if not Path(stats_file).exists():
+            raise FileNotFoundError(f"stats_file not found: {stats_file}")
+        paw_stats = PAWStats.load(str(stats_file))
+        print(f"Loaded precomputed PAW standardization stats from {stats_file}")
+
     if using_json_split:
-        paw_stats = compute_paw_stats([str(f) for f in train_files], min_atoms=stats_min_atoms)
+        if not use_stats_file:
+            paw_stats = compute_paw_stats([str(f) for f in train_files], min_atoms=stats_min_atoms)
         train_set = PAWCHGCARDataset(train_files, target_channel=target_channel, stats=paw_stats)
         val_set = PAWCHGCARDataset(val_files, target_channel=target_channel, stats=paw_stats)
         test_set = PAWCHGCARDataset(test_files, target_channel=target_channel, stats=paw_stats)
     else:
         dataset = PAWCHGCARDataset(train_files, target_channel=target_channel)
         train_idx, val_idx = make_element_covered_split(dataset, cfg.val_fraction, cfg.seed)
-        # Train-only provenance: compute stats over the train subset's files, attach.
-        train_subset_files = [dataset.files[i] for i in train_idx]
-        paw_stats = compute_paw_stats([str(f) for f in train_subset_files], min_atoms=stats_min_atoms)
+        if not use_stats_file:
+            # Train-only provenance: compute stats over the train subset's files, attach.
+            train_subset_files = [dataset.files[i] for i in train_idx]
+            paw_stats = compute_paw_stats([str(f) for f in train_subset_files], min_atoms=stats_min_atoms)
         dataset.stats = paw_stats
         train_set = torch.utils.data.Subset(dataset, train_idx)
         val_set = torch.utils.data.Subset(dataset, val_idx)
@@ -1454,6 +1559,9 @@ def main():
             )
 
     print("Done")
+
+    if getattr(lit_model, "test_csv_path", None):
+        print(f"Per-structure test error CSV: {lit_model.test_csv_path}")
 
 
 if __name__ == "__main__":
