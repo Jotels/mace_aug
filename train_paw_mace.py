@@ -1141,22 +1141,14 @@ class LightningPAWModule(pl.LightningModule):
         total_mse = (diff ** 2 * maskf).sum() / total_count
 
         # Tr(D) and Tr(D^2) per-atom relative squared error, same definition as
-        # the moment regularizer (rel = (pred - target) / (|target| + eps)).
-        pred_m, pred_valid = moments_from_coeffs(pred_phys, batch["atomic_numbers"], [1, 2])
-        target_m, target_valid = moments_from_coeffs(target_phys, batch["atomic_numbers"], [1, 2])
-        m_valid = pred_valid & target_valid
+        # the moment regularizer (rel = (pred - target) / (|target| + eps)). Every
+        # atom maps to a PAW schema, so moments are defined for all rows.
+        pred_m, _ = moments_from_coeffs(pred_phys, batch["atomic_numbers"], [1, 2])
+        target_m, _ = moments_from_coeffs(target_phys, batch["atomic_numbers"], [1, 2])
         rel_sq = ((pred_m - target_m) / (target_m.abs() + 1e-6)) ** 2  # [n_atoms, 2]
 
-        def _round_list(t, valid=None):
-            vals = t.detach().cpu().tolist()
-            if valid is None:
-                return [round(float(v), 8) for v in vals]
-            keep = valid.detach().cpu().tolist()
-            return [round(float(v), 8) if ok else None for v, ok in zip(vals, keep)]
-
-        def _round_or_none(t, valid):
-            v = t[valid]
-            return round(float(v.mean()), 8) if v.numel() > 0 else None
+        def _round_list(t):
+            return [round(float(v), 8) for v in t.detach().cpu().tolist()]
 
         self.test_per_structure.append({
             "material_id": batch["material_ids"][0],
@@ -1167,10 +1159,10 @@ class LightningPAWModule(pl.LightningModule):
             "atomic_mae": _round_list(atomic_mae),
             "total_mse": round(float(total_mse), 8),
             "atomic_mse": _round_list(atomic_mse),
-            "total_tr1_rel_mse": _round_or_none(rel_sq[:, 0], m_valid),
-            "atomic_tr1_rel_mse": _round_list(rel_sq[:, 0], m_valid),
-            "total_tr2_rel_mse": _round_or_none(rel_sq[:, 1], m_valid),
-            "atomic_tr2_rel_mse": _round_list(rel_sq[:, 1], m_valid),
+            "total_tr1_rel_mse": round(float(rel_sq[:, 0].mean()), 8),
+            "atomic_tr1_rel_mse": _round_list(rel_sq[:, 0]),
+            "total_tr2_rel_mse": round(float(rel_sq[:, 1].mean()), 8),
+            "atomic_tr2_rel_mse": _round_list(rel_sq[:, 1]),
         })
 
         if batch_idx >= self.test_speed_warmup_batches:
