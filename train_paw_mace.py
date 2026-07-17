@@ -9,11 +9,14 @@ from __future__ import annotations
 # weights_only workaround (mace's __init__ does this on import). Idempotent.
 import os as _os, sys as _sys
 _os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
-_MACE_PKG = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "mace")
-if _MACE_PKG not in _sys.path:
-    _sys.path.insert(0, _MACE_PKG)
+# The vendored package lives at mace_aug/mace/mace and imports itself as top-level
+# `mace` (e.g. `from mace.tools ...`). Put its parent first on sys.path so
+# `import mace` binds the inner package, then alias `mace.mace` -> it because this
+# module spells imports `from mace.mace.X`. Insert unconditionally so it wins
+# regardless of any pre-existing sys.path entry.
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "mace"))
 import mace as _mace  # noqa: E402  -> mace_aug/mace/mace
-_sys.modules.setdefault("mace.mace", _mace)
+_sys.modules["mace.mace"] = _mace
 # --- end bootstrap -----------------------------------------------------------
 
 import argparse

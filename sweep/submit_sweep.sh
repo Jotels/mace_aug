@@ -13,7 +13,7 @@
 # One array task per sweep point == one GPU per config. SLURM fans these across
 # every free 3090; %4 throttles to 4 concurrent tasks (raise/lower to taste).
 #     cd sweep && python gen_configs.py            # (re)generate configs + manifest
-#     sbatch --array=0-14%4 submit_sweep.sh        # 15 points (0..14), 4 at a time
+#     sbatch --array=0-14%5 submit_sweep.sh        # 15 points (0..14), 4 at a time
 # Rerun a single point:  sbatch --array=13 submit_sweep.sh   # e.g. cueq_mul_ir
 # Time cueq alone:       sbatch --array=0,13,14 submit_sweep.sh  # e3nn vs both layouts
 
