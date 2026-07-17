@@ -1,0 +1,15 @@
+configs/00_baseline.yaml
+configs/01_moment_off.yaml
+configs/02_moment_strong.yaml
+configs/03_moment_tr1only.yaml
+configs/04_r4.yaml
+configs/05_r6.yaml
+configs/06_r8.yaml
+configs/07_r10.yaml
+configs/08_tp_l3_w16.yaml
+configs/09_linear_l6.yaml
+configs/10_r6_moment_off.yaml
+configs/11_r8_moment_off.yaml
+configs/12_linear_l6_moment_off.yaml
+configs/13_cueq_mul_ir.yaml
+configs/14_cueq_ir_mul.yaml

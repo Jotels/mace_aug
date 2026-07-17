@@ -1,0 +1,99 @@
+# base_24gb.yaml
+# ---------------------------------------------------------------------------
+# Base config for the hyperparameter sweep on RTX 3090 (24 GB VRAM), partition
+# sm3090. This is the SHARED baseline; gen_configs.py derives one YAML per sweep
+# point from it, overriding only the swept keys.
+#
+# Memory note: the tuned local_config_16gb.yaml already fits this exact
+# architecture (w32 / l3 / r12) on 16 GB, so on 24 GB the baseline runs with
+# ~50% headroom. batch_size is hard-locked to 1 (collate supports only 1) and
+# there is no grad-accumulation knob, so per-step VRAM is set by the LARGEST
+# structure in the split, not the average. The only sweep points that approach
+# the 24 GB limit are high r_max and the linear-head @ max_ell=6 arm (both
+# guarded in gen_configs.py).
+# ---------------------------------------------------------------------------
+project:
+  base_name: paw-mace-augmentation
+  split_name: 1k
+  run_name: auto
+
+  data_dir: ./data
+  out_dir: ./checkpoints
+
+  hpc_data_dir: /home/scratch12/jels/MP_FULL_2025
+  hpc_out_dir: ./paw_mace_runs/1k
+
+runtime:
+  use_hpc_paths: auto # auto, true, false
+lightning:
+  enabled: true
+  accelerator: auto
+  devices: auto
+  # Keep 32: equivariant (e3nn) tensor products are precision-sensitive. Only
+  # fall back to bf16-mixed if a specific point OOMs.
+  precision: 32
+  log_every_n_steps: 1
+  model_summary_depth: 2
+  inference_speed_warmup_batches: 2
+  save_top_k: 1
+wandb:
+  enabled: true
+  project: auto
+  entity: null
+  name: auto
+  tags:
+    - direct-physical
+    - gated
+    - mace
+    - sweep-24gb
+  mode: online
+
+data:
+  augmentation_channel: total # total or mag
+  stats_file: null
+  split_file: /home/energy/jels/mace_aug/data_splits/datasplits_mpfull2025_1k.json
+  use_split_file_on_hpc: true
+  export_test_predictions: true
+  aug_pred_dir_test: auto
+  strict_split_ids: false
+
+seed: 5
+epochs: 20
+batch_size: 1
+# DataLoader workers; match --cpus-per-task in the submit script. CPU/RAM only,
+# does not affect VRAM.
+num_workers: 8
+val_fraction: 0.1
+
+optimizer:
+  lr: 0.01
+  backbone_lr_multiplier: 0.1
+  weight_decay: 0.000001
+  grad_clip: 0.0
+
+loss:
+  name: mse
+  delta: 1.0
+  gate_weight: 0.01
+  gate_threshold: 0.000001
+  # The "eigenvalue loss" == moment regularization on Tr(D)/Tr(D^2). Swept below.
+  moment_reg_enabled: true
+  moment_lambda_tr1: 0.05
+  moment_lambda_tr2: 0.02
+  moment_eps: 0.000001
+
+model:
+  hidden_width: 32
+  max_ell: 3
+  r_max: 12.0
+  num_interactions: 2
+  correlation: 2
+  # Should roughly track the true mean neighbor count at this r_max; the sweep
+  # scales it ~r^3 when it varies r_max (see gen_configs.py).
+  avg_num_neighbors: 45.0
+  use_tensor_product_for_high_L: true
+  # cuequivariance acceleration for the MACE backbone (swept separately). Off in
+  # the baseline so it is the pure-e3nn timing reference. mul_ir = e3nn-native,
+  # no bridge; ir_mul = production path, transposed back to mul_ir before the head.
+  enable_cueq: false
+  cueq_layout: mul_ir

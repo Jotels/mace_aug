@@ -1,0 +1,67 @@
+project:
+  base_name: paw-mace-augmentation
+  split_name: 1k
+  run_name: auto
+  data_dir: ./data
+  out_dir: ./checkpoints
+  hpc_data_dir: /home/scratch12/jels/MP_FULL_2025
+  hpc_out_dir: ./paw_mace_runs/1k
+runtime:
+  use_hpc_paths: auto
+lightning:
+  enabled: true
+  accelerator: auto
+  devices: auto
+  precision: 32
+  log_every_n_steps: 1
+  model_summary_depth: 2
+  inference_speed_warmup_batches: 2
+  save_top_k: 1
+wandb:
+  enabled: true
+  project: auto
+  entity: null
+  name: 13_cueq_mul_ir
+  tags:
+  - direct-physical
+  - gated
+  - mace
+  - sweep-24gb
+  mode: online
+data:
+  augmentation_channel: total
+  stats_file: null
+  split_file: /home/energy/jels/mace_aug/data_splits/datasplits_mpfull2025_1k.json
+  use_split_file_on_hpc: true
+  export_test_predictions: true
+  aug_pred_dir_test: auto
+  strict_split_ids: false
+seed: 5
+epochs: 20
+batch_size: 1
+num_workers: 8
+val_fraction: 0.1
+optimizer:
+  lr: 0.01
+  backbone_lr_multiplier: 0.1
+  weight_decay: 1.0e-06
+  grad_clip: 0.0
+loss:
+  name: mse
+  delta: 1.0
+  gate_weight: 0.01
+  gate_threshold: 1.0e-06
+  moment_reg_enabled: true
+  moment_lambda_tr1: 0.05
+  moment_lambda_tr2: 0.02
+  moment_eps: 1.0e-06
+model:
+  hidden_width: 32
+  max_ell: 3
+  r_max: 12.0
+  num_interactions: 2
+  correlation: 2
+  avg_num_neighbors: 45.0
+  use_tensor_product_for_high_L: true
+  enable_cueq: true
+  cueq_layout: mul_ir

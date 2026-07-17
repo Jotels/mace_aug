@@ -24,7 +24,7 @@ import random
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -52,6 +52,7 @@ from mace.mace.data import AtomicData
 from mace.mace.tools.utils import AtomicNumberTable
 from mace.mace.modules.models import MACE
 from mace.mace.modules import interaction_classes
+from mace.mace.modules.wrapper_ops import CuEquivarianceConfig, get_layout
 
 from run_paw_chgcar import (
     build_training_example_from_chgcar_dual,
@@ -616,6 +617,36 @@ def collate_mace_graphs(items: List[Dict], z_table: AtomicNumberTable, r_max: fl
 # Model
 # ----------------------------
 
+def build_cueq_config(cfg: SimpleNamespace) -> Optional[CuEquivarianceConfig]:
+    """
+    Build a CuEquivarianceConfig from cfg.model, or None when disabled.
+
+    cfg.model.enable_cueq: bool (default False)
+    cfg.model.cueq_layout: "mul_ir" | "ir_mul" (default "mul_ir")
+
+    "mul_ir" keeps node_feats in e3nn layout so the PAW head needs no bridge;
+    "ir_mul" matches the production --only_cueq path and is transposed back to
+    mul_ir in MACEBackbone before the head. cueq's torch ops run on CPU (via
+    naive/fallback kernels), so this works locally without CUDA — just slowly.
+    """
+    if not getattr(cfg.model, "enable_cueq", False):
+        return None
+
+    layout = getattr(cfg.model, "cueq_layout", "mul_ir")
+    config = CuEquivarianceConfig(
+        enabled=True,
+        layout=layout,
+        group="O3_e3nn",
+        optimize_all=True,
+        conv_fusion=False,
+    )
+    if not config.enabled:
+        # cuequivariance is not installed; __post_init__ disabled it.
+        print("WARNING: enable_cueq set but cuequivariance unavailable; using e3nn.")
+        return None
+    return config
+
+
 class MACEBackbone(nn.Module):
     def __init__(
         self,
@@ -628,6 +659,7 @@ class MACEBackbone(nn.Module):
         avg_num_neighbors: float,
         num_bessel: int = 8,
         num_polynomial_cutoff: int = 5,
+        cueq_config: Optional[CuEquivarianceConfig] = None,
     ):
         super().__init__()
 
@@ -655,7 +687,23 @@ class MACEBackbone(nn.Module):
             gate=torch.nn.functional.silu,
             radial_MLP=[64, 64, 64],
             keep_last_layer_irreps=True,
+            cueq_config=cueq_config,
         )
+
+        # The PAW head is pure e3nn and expects mul_ir layout. When cueq runs in
+        # ir_mul layout, node_feats come out irrep-dim-major; transpose them back
+        # to mul_ir before the head (same bridge MACE uses internally for oeq).
+        self._to_mul_ir = None
+        if get_layout(cueq_config) == "ir_mul":
+            import cuequivariance as cue
+            import cuequivariance_torch as cuet
+
+            self._to_mul_ir = cuet.TransposeIrrepsLayout(
+                cue.Irreps(cueq_config.group, str(self.node_feats_irreps)),
+                source=cue.ir_mul,
+                target=cue.mul_ir,
+                use_fallback=True,
+            )
 
     def forward(self, batch) -> Dict[str, torch.Tensor]:
         out = self.model(
@@ -673,7 +721,11 @@ class MACEBackbone(nn.Module):
         if "node_feats" not in out:
             raise RuntimeError("MACE did not return node_feats.")
 
-        return {"node_feats": out["node_feats"]}
+        node_feats = out["node_feats"]
+        if self._to_mul_ir is not None:
+            node_feats = self._to_mul_ir(node_feats)
+
+        return {"node_feats": node_feats}
 
 
 class PAWAugModel(nn.Module):
@@ -688,6 +740,7 @@ class PAWAugModel(nn.Module):
         correlation: int,
         avg_num_neighbors: float,
         use_tensor_product_for_high_L: bool,
+        cueq_config: Optional[CuEquivarianceConfig] = None,
     ):
         super().__init__()
 
@@ -704,6 +757,7 @@ class PAWAugModel(nn.Module):
             num_interactions=num_interactions,
             correlation=correlation,
             avg_num_neighbors=avg_num_neighbors,
+            cueq_config=cueq_config,
         )
 
         self.paw_head = MultiSchemaPAWHead(
@@ -1476,6 +1530,10 @@ def main():
 
     print(f"Hidden irreps: {hidden_irreps}")
 
+    cueq_config = build_cueq_config(cfg)
+    if cueq_config is not None:
+        print(f"cuequivariance enabled (layout={cueq_config.layout_str})")
+
     model = PAWAugModel(
         hidden_irreps=hidden_irreps,
         atomic_numbers=atomic_numbers,
@@ -1486,6 +1544,7 @@ def main():
         correlation=cfg.model.correlation,
         avg_num_neighbors=cfg.model.avg_num_neighbors,
         use_tensor_product_for_high_L=cfg.model.use_tensor_product_for_high_L,
+        cueq_config=cueq_config,
     )
 
     def make_loader(ds, shuffle: bool):

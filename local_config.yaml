@@ -71,3 +71,8 @@ model:
   correlation: 2
   avg_num_neighbors: 45.0
   use_tensor_product_for_high_L: true
+  # cuequivariance acceleration for the MACE backbone. Runs on CPU too (slowly).
+  # cueq_layout: mul_ir (e3nn-native, no bridge) or ir_mul (production path,
+  # transposed back to mul_ir before the PAW head).
+  enable_cueq: false
+  cueq_layout: mul_ir
